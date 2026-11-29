@@ -26,6 +26,7 @@ Launch modes:
 | `deerflow chat` | Same TUI conversation surface |
 | `deerflow --continue` | Resume the most recent thread |
 | `deerflow --resume THREAD` | Resume a thread by id |
+| `deerflow --list-threads [--json] [--limit N]` | List saved thread IDs without opening the TUI |
 | `deerflow --print "question"` | Headless one-shot answer to stdout; on failure a concise stderr line and exit 1 |
 | `deerflow --json "question"` | Headless newline-delimited `StreamEvent`s; on failure one terminal `{"type": "error"}` record and exit 1 |
 | `deerflow --recursion-limit 250 --print "question"` | Set the headless agent-loop super-step limit |
@@ -38,6 +39,16 @@ a bare flag (`deerflow summarize this repo --print`) are the message, as with
 `--cli`. A message given on the command line wins over piped stdin. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
 recovered. `--print` and `--json` cannot be combined; pick one output mode.
+
+`--list-threads` goes first and reads the configured embedded checkpointer. It
+lists up to 20 threads by default, most recently active first (like `--continue`).
+Use `--limit N` with a positive integer to change the maximum. Text output has
+one full thread ID per line. `--json` in listing mode emits a single document
+with a `thread_list` array of thread records (`thread_id`, `title`, `created_at`,
+`updated_at`, `latest_checkpoint_id`), rather than chat events. Copy a listed
+`thread_id` into `deerflow --resume THREAD`. Listing needs neither Textual nor
+a model call. To see conversations across invocations, configure a persistent
+checkpointer such as SQLite or PostgreSQL.
 
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.

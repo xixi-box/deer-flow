@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deerflow",
         description="DeerFlow terminal workbench — a TUI over the embedded DeerFlow harness.",
-        epilog="Extension management: deerflow extensions --help",
+        epilog="Saved conversations: deerflow --list-threads --help. Extension management: deerflow extensions --help",
         add_help=True,
     )
     parser.add_argument("message", nargs="*", help="initial prompt for the TUI, or the message for --print, --json or --cli")
@@ -216,6 +216,8 @@ deerflow — DeerFlow terminal workbench
   deerflow --tui-transparent    use the terminal's default background
   deerflow --continue           resume the most recent thread in the UI
   deerflow --resume THREAD      resume a thread by id or title
+  deerflow --list-threads [--json] [--limit N]
+                               list saved threads, most recently active first
   deerflow --print "question"   one-shot answer to stdout
   deerflow --json "question"    stream newline-delimited JSON events
   deerflow --recursion-limit N --print "question"
@@ -245,6 +247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         from deerflow.extensions.cli import main as extensions_main
 
         return extensions_main(argv[1:])
+    if argv and argv[0] == "--list-threads":
+        return _run_thread_list(argv[1:])
     plan = plan_launch(
         argv,
         stdin_isatty=sys.stdin.isatty(),
@@ -269,7 +273,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _make_session():
     # Imported lazily so the pure planning path never imports the heavy harness.
-    # Headless one-shots never use the threads_meta writer, so skip persistence
+    # Headless commands never use the threads_meta writer, so skip persistence
     # (no background loop / engine / connection pool just to discard it).
     from .session import open_session
 
@@ -295,6 +299,27 @@ def _silence_closed_stdout() -> None:
             os.dup2(devnull.fileno(), stdout_fd)
     except (OSError, ValueError):
         pass
+
+
+def _run_thread_list(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="deerflow --list-threads", description="List saved threads, most recently active first.", allow_abbrev=False)
+    parser.add_argument("--json", action="store_true", help="emit one JSON document with a thread_list array")
+    parser.add_argument("--limit", type=_positive_int, default=20, metavar="N", help="maximum number of threads (default: %(default)s)")
+    args = parser.parse_args(argv)
+
+    try:
+        threads = _make_session().client.list_threads(limit=args.limit, sort_by="updated_at")
+        if args.json:
+            print(json.dumps(threads, ensure_ascii=False), flush=True)
+        elif threads["thread_list"]:
+            print("\n".join(thread["thread_id"] for thread in threads["thread_list"]), flush=True)
+    except BrokenPipeError:
+        _silence_closed_stdout()
+        return 1
+    except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
+        print(f"Error: {_error_text(exc)}", file=sys.stderr)
+        return 1
+    return 0
 
 
 class _RunOutcome:

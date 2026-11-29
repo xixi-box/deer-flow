@@ -6,8 +6,14 @@ from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
-from deerflow.client import StreamEvent
+from deerflow.agents.thread_state import ThreadState
+from deerflow.client import DeerFlowClient, StreamEvent
+from deerflow.config.app_config import AppConfig
+from deerflow.config.database_config import DatabaseConfig
+from deerflow.runtime.checkpointer import provider
 from deerflow.tui import cli
 
 
@@ -61,6 +67,75 @@ def test_main_json_emits_ndjson_stream_events(monkeypatch, capsys):
     payloads = [json.loads(ln) for ln in lines]
     assert payloads[0]["type"] == "messages-tuple"
     assert payloads[-1]["type"] == "end"
+
+
+def test_main_lists_saved_threads_for_resume(monkeypatch, capsys, tmp_path):
+    config = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, database=DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    monkeypatch.setattr(provider, "get_app_config", lambda: config)
+    monkeypatch.setattr(provider, "ensure_config_loaded", lambda: None)
+    monkeypatch.setattr(provider, "get_checkpointer_config", lambda: None)
+    monkeypatch.setattr(provider, "_checkpointer", None)
+    monkeypatch.setattr(provider, "_checkpointer_ctx", None)
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: config)
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(tmp_path / "unused-config.yaml"))
+    monkeypatch.delenv("DEER_FLOW_TUI", raising=False)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: False)
+
+    older = "older-thread-with-a-full-id"
+    newer = "newer-thread-with-a-full-id"
+    try:
+        saver = provider.get_checkpointer()
+        graph = create_agent(model=FakeListChatModel(responses=["reply"]), state_schema=ThreadState, checkpointer=saver)
+        monkeypatch.setattr(DeerFlowClient, "_ensure_agent", lambda *args, **kwargs: (graph, None))
+        for thread_id, prompt in [(older, "first turn"), (newer, "another chat"), (older, "second turn")]:
+            assert cli.main(["--resume", thread_id, "--print", prompt]) == 0
+            assert capsys.readouterr().out == "reply\n"
+
+        assert cli.main(["--list-threads", "--json", "--limit", "1"]) == 0
+        result = capsys.readouterr()
+        assert result.err == ""
+        (thread,) = json.loads(result.out)["thread_list"]
+        assert thread["thread_id"] == older
+
+        assert cli.main(["--list-threads"]) == 0
+        assert capsys.readouterr().out.splitlines() == [older, newer]
+
+        assert cli.main(["--resume", thread["thread_id"], "--print", "resumed turn"]) == 0
+        assert capsys.readouterr().out == "reply\n"
+        saved = graph.get_state({"configurable": {"thread_id": older}})
+        assert [m.content for m in saved.values["messages"] if m.type == "human"] == ["first turn", "second turn", "resumed turn"]
+    finally:
+        provider.reset_checkpointer()
+
+
+@pytest.mark.parametrize("argv", [["--limit", "0"], ["--limit", "invalid"], ["--json", "a prompt"], ["--print"]])
+def test_thread_list_rejects_invalid_arguments_before_opening_session(argv, monkeypatch):
+    monkeypatch.setattr(cli, "_make_session", lambda: pytest.fail("invalid arguments opened a session"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--list-threads", *argv])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("argv", "mode", "message"),
+    [
+        (["threads", "list"], "tui", "threads list"),
+        (["threads", "list", "--json"], "json", "threads list"),
+        (["threads", "list", "from", "this", "dump", "--print"], "print", "threads list from this dump"),
+        (["chat", "--json", "threads list"], "json", "threads list"),
+    ],
+)
+def test_thread_list_preserves_positional_chat(argv, mode, message, monkeypatch):
+    monkeypatch.setenv("DEER_FLOW_TUI", "1")
+
+    def run(plan):
+        assert (plan.mode, plan.message) == (mode, message)
+        return 0
+
+    monkeypatch.setattr(cli, f"_run_{mode}", run)
+    assert cli.main(argv) == 0
 
 
 def test_main_json_passes_explicit_recursion_limit(monkeypatch, capsys):
