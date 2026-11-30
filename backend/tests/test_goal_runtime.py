@@ -503,6 +503,20 @@ async def test_evaluator_format_retry_requires_a_normal_completion(metadata, ans
     model.ainvoke.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_evaluator_accepts_verdict_before_trailing_bracket_prose():
+    response = AIMessage(
+        content=[{"type": "text", "text": '{"satisfied": true, "reason": "Checked {target}.", "evidence_summary": "Tests passed."}'}, "Note: the config {a: 1} was not checked."],
+        response_metadata={"finish_reason": "stop"},
+    )
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=response))
+    result = await goal.evaluate_goal_completion(goal.build_goal_state("Report"), [HumanMessage(content="Report"), AIMessage(content="Done")], model=model)
+
+    assert result["satisfied"] is True
+    assert result["reason"] == "Checked {target}."
+    assert result["evidence_summary"] == "Tests passed."
+
+
 def test_evaluate_goal_completion_uses_non_thinking_model(monkeypatch):
     fake_model = MagicMock()
     fake_model.ainvoke = AsyncMock(return_value=SimpleNamespace(content='{"satisfied": true, "reason": "Done", "evidence_summary": "Done"}'))

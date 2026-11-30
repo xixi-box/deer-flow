@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+from typing import Any, Literal
 
 # A word boundary also accepts punctuation in unrelated XML/HTML tag names.
 # Keep the exact unfinished prefix for leading-summary cleanup.
@@ -134,6 +136,20 @@ def strip_markdown_code_fence(text: str) -> str:
     if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].startswith("```"):
         return "".join(lines[1:-1]).strip()
     return stripped
+
+
+def decode_json_container(text: str, *, opener: Literal["[", "{"]) -> Any:
+    """Decode from the first expected opener, ignoring text after the JSON value.
+
+    Return None if the delimiters are missing. A malformed candidate raises
+    instead of falling back to a nested value or a later example in the prose.
+    """
+    start = text.find(opener)
+    closer = "]" if opener == "[" else "}"
+    if start == -1 or text.find(closer, start + 1) == -1:
+        return None
+    value, _ = json.JSONDecoder().raw_decode(text, idx=start)
+    return value
 
 
 def extract_response_text(content: object) -> str:

@@ -1,7 +1,7 @@
 """Tests for goal synthesis from conversation (``/goal from-chat``).
 
-The synthesis module is harness-level and LLM-shaped: every test mocks
-``run_oneshot_llm`` so the suite stays offline. The pins here are the
+The synthesis module is harness-level and uses model doubles so the suite
+stays offline. The pins here are the
 contracts the Gateway route and the IM manager rely on:
 
 * the context builder keeps the summary plus the newest visible messages
@@ -20,6 +20,7 @@ contracts the Gateway route and the IM manager rely on:
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -35,6 +36,7 @@ from deerflow.runtime.goal_synthesis import (
     build_synthesis_context,
     synthesize_goal_objective,
 )
+from deerflow.utils import oneshot_llm
 from deerflow.utils.goal_objective import MAX_GOAL_OBJECTIVE_CHARS
 
 _PII = PiiRedactionConfig(enabled=True, token_secret="unit-test-deployment-secret-0123456789")
@@ -306,6 +308,16 @@ async def test_synthesize_malformed_output_raises_synthesis_error(monkeypatch):
 async def test_synthesize_code_fenced_json_is_accepted(monkeypatch):
     _mock_llm(monkeypatch, "```json\n" + _verdict("Finish the report.") + "\n```")
     assert await synthesize_goal_objective(context="c", guidance="", app_config=_PLAIN_CONFIG) == "Finish the report."
+
+
+@pytest.mark.asyncio
+async def test_synthesize_accepts_objective_before_trailing_bracket_prose(monkeypatch):
+    objective = 'Document the "<think>" and {version} placeholders.'
+    response = AIMessage(content=f"<think>Drafting.</think>\n{_verdict(objective)}\nKeep the {{version}} placeholder.")
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=response))
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: model)
+
+    assert await synthesize_goal_objective(context="c", app_config=_PLAIN_CONFIG) == objective
 
 
 @pytest.mark.asyncio

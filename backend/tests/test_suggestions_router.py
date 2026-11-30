@@ -208,7 +208,8 @@ def test_generate_suggestions_parses_list_block_content(monkeypatch):
     assert fake_model.ainvoke.await_args.kwargs["config"] == {"run_name": "suggest_agent"}
 
 
-def test_generate_suggestions_parses_output_text_block_content(monkeypatch):
+@pytest.mark.parametrize("suffix", [pytest.param("", id="fenced"), pytest.param("\nBased on [the docs].", id="trailing_bracket_prose")])
+def test_generate_suggestions_parses_output_text_block_content(monkeypatch, suffix):
     req = suggestions.SuggestionsRequest(
         messages=[
             suggestions.SuggestionMessage(role="user", content="Hi"),
@@ -218,7 +219,7 @@ def test_generate_suggestions_parses_output_text_block_content(monkeypatch):
         model_name=None,
     )
     fake_model = MagicMock()
-    fake_model.ainvoke = AsyncMock(return_value=MagicMock(content=[{"type": "output_text", "text": '```json\n["Q1", "Q2"]\n```'}]))
+    fake_model.ainvoke = AsyncMock(return_value=MagicMock(content=[{"type": "output_text", "text": '```json\n["Q1", "Q2"]\n```' + suffix}]))
     monkeypatch.setattr(oneshot_llm, "create_chat_model", lambda **kwargs: fake_model)
 
     # Bypass the require_permission decorator (which needs request +
