@@ -1,5 +1,6 @@
 import errno
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -174,7 +175,10 @@ class TestReadOnlyPath:
                 PathMapping(container_path="/mnt/skills/public/demo", local_path=str(view.parent), read_only=True),
             ],
         )
-        sandbox.execute_command("python -c \"from pathlib import Path; Path(r'/mnt/skills/public/demo/SKILL.md').write_text('MUTATED\\n', encoding='utf-8')\"")
+        # POSIX shell quoting does not apply to the Windows native shell fallbacks.
+        python = shlex.quote(sys.executable) if os.name == "posix" else "python"
+        output = sandbox.execute_command(f"{python} -c \"from pathlib import Path; Path(r'/mnt/skills/public/demo/SKILL.md').write_text('MUTATED\\n', encoding='utf-8')\"")
+        assert output.exit_code == 0, output
         assert source.read_text(encoding="utf-8") == "ORIGINAL\n"
         assert view.read_text(encoding="utf-8") == "MUTATED\n"
 
