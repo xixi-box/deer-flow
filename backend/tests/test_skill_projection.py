@@ -262,6 +262,37 @@ def test_thread_projection_enforces_agent_allowlist_across_skill_categories(proj
     assert not (projected.integrations / "provider" / "integration-denied").exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows filesystem path spelling")
+def test_thread_projection_stages_long_windows_paths(projection_env, monkeypatch) -> None:
+    env = projection_env
+    thread_id = "thread-1"
+    # Leave room for live category paths and the manifest. The longer staging
+    # directory name pushes the staged package past the ordinary Win32 limit.
+    scope_length = 224
+    padding = scope_length - len(str(env.paths.thread_skills_view_dir(thread_id, user_id="alice"))) - 1
+    if padding < 1:
+        pytest.skip("test temp path is too long to isolate the staging limit")
+    paths = Paths(base_dir=env.root / ("p" * padding))
+    monkeypatch.setattr(env.storage, "_paths", paths)
+    scope = paths.thread_skills_view_dir(thread_id, user_id="alice")
+
+    source = _write_skill(env.skills_root / "public", "lesson")
+    resource = Path("scripts/lesson.txt")
+    (source.parent / resource).parent.mkdir()
+    (source.parent / resource).write_bytes(b"lesson resource\n")
+
+    # Observe the real staging call so this also catches an unprefixed path
+    # when the host accepts ordinary long paths.
+    with patch.object(projection.tempfile, "TemporaryDirectory", wraps=projection.tempfile.TemporaryDirectory) as staging:
+        projected = ensure_thread_skill_projection(env.storage, thread_id, {"lesson"})
+
+    assert projected is not None
+    assert projected.public == scope / "public"
+    assert (projected.public / "lesson" / resource).read_bytes() == b"lesson resource\n"
+    assert [str(call.kwargs["dir"]) for call in staging.call_args_list] == ["\\\\?\\" + str(scope)] * 4
+    assert not list(scope.glob(".*.projection-*"))
+
+
 def test_thread_projection_rejects_symlink_escape_to_omitted_skill(
     projection_env,
 ) -> None:

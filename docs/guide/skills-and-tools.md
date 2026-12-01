@@ -305,6 +305,9 @@ and changed links are repaired from the canonical skills on the next acquire;
 inode and timestamp drift on shared storage does not force a rebuild. Integrity
 checks read the projected files, so larger packages increase acquire-time read I/O.
 
+On Windows, skill projection rebuilds use extended-length paths for local
+category staging and reconciliation. Sandbox mounts use ordinary host paths.
+
 Skill projection manifest saves preserve the original error or interruption even if temporary-file cleanup or its logging also fails. Manifest files retain their private filesystem permissions.
 
 ```
