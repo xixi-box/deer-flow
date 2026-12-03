@@ -25,6 +25,7 @@ import {
   useChannelConnections,
   useChannelProviders,
   useConnectChannelProvider,
+  useDisconnectChannelConnection,
   useDisconnectChannelProvider,
 } from "@/core/channels/hooks";
 import {
@@ -92,6 +93,22 @@ function getStatusLabel(
   return t.channels.notConnected;
 }
 
+function getConnectionStatusLabel(
+  connection: ChannelConnection,
+  t: ReturnType<typeof useI18n>["t"],
+): string {
+  if (connection.status === "connected") {
+    return t.channels.connected;
+  }
+  if (connection.status === "pending") {
+    return t.channels.pending;
+  }
+  if (connection.status === "revoked") {
+    return t.channels.revoked;
+  }
+  return t.channels.notConnected;
+}
+
 function getProviderUnavailableReason(
   provider: ChannelProvider,
   t: ReturnType<typeof useI18n>["t"],
@@ -110,14 +127,15 @@ function getProviderUnavailableReason(
 
 function ChannelProviderItem({
   provider,
-  connection,
+  connections,
 }: {
   provider: ChannelProvider;
-  connection?: ChannelConnection;
+  connections: ChannelConnection[];
 }) {
   const { t } = useI18n();
   const connectMutation = useConnectChannelProvider();
   const configureMutation = useConfigureChannelProvider();
+  const disconnectConnectionMutation = useDisconnectChannelConnection();
   const disconnectProviderMutation = useDisconnectChannelProvider();
   const [setupOpen, setSetupOpen] = useState(false);
   const [setupStep, setSetupStep] = useState<"setup" | "binding">("setup");
@@ -127,25 +145,58 @@ function ChannelProviderItem({
     setSetupOpen(true);
   };
   const runtimeAvailable = provider.configured && !provider.unavailable_reason;
+  const connectedConnections = connections.filter(
+    (connection) => connection.status === "connected",
+  );
+  const representativeConnection =
+    connectedConnections[0] ??
+    connections.find((connection) => connection.status !== "revoked") ??
+    connections[0];
   const isConnected =
     runtimeAvailable &&
-    (connection?.status === "connected" ||
+    (connectedConnections.length > 0 ||
       provider.connection_status === "connected");
   const canEditRuntimeConfig = providerCanEditRuntimeConfig(provider);
   const canConnect =
-    (provider.connectable ?? (provider.enabled && provider.configured)) &&
-    !isConnected;
+    provider.connectable ?? (provider.enabled && provider.configured);
   const isConnecting =
     (connectMutation.isPending &&
       connectMutation.variables === provider.provider) ||
     (configureMutation.isPending &&
       configureMutation.variables?.provider === provider.provider);
-  const isDisconnecting =
+  const isDisconnectingProvider =
     disconnectProviderMutation.isPending &&
     disconnectProviderMutation.variables === provider.provider;
-  const connectionLabel = connection ? getConnectionLabel(connection) : null;
-  const statusLabel = getStatusLabel(provider, connection, t);
+  const statusLabel = getStatusLabel(provider, representativeConnection, t);
   const unavailableReason = getProviderUnavailableReason(provider, t);
+  const providerName = channelProviderName(provider, t);
+
+  const unlinkConnection = (connection: ChannelConnection) => {
+    void disconnectConnectionMutation
+      .mutateAsync(connection.id)
+      .then(() => {
+        toast.success(t.channels.revoked);
+      })
+      .catch((error) => {
+        toast.error(
+          error instanceof Error ? error.message : t.channels.unavailable,
+        );
+      });
+  };
+
+  const disableProvider = () => {
+    if (!window.confirm(t.channels.disableConfirm(providerName))) return;
+    void disconnectProviderMutation
+      .mutateAsync(provider.provider)
+      .then(() => {
+        toast.success(t.channels.revoked);
+      })
+      .catch((error) => {
+        toast.error(
+          error instanceof Error ? error.message : t.channels.unavailable,
+        );
+      });
+  };
 
   const startConnect = (
     connectProvider: ChannelProvider,
@@ -198,7 +249,7 @@ function ChannelProviderItem({
         </ItemMedia>
         <ItemContent className="min-w-0">
           <ItemTitle className="w-full">
-            <span className="truncate">{channelProviderName(provider, t)}</span>
+            <span className="truncate">{providerName}</span>
             <Badge
               variant={isConnected ? "default" : "outline"}
               className={cn(!isConnected && "text-muted-foreground")}
@@ -209,13 +260,59 @@ function ChannelProviderItem({
           </ItemTitle>
           <ItemDescription className="line-clamp-none">
             {getProviderDescription(provider, t.channels.descriptions)}
-            {isConnected && connectionLabel
-              ? ` ${t.channels.connectedAs(connectionLabel)}`
-              : ""}
             {!isConnected && provider.unavailable_reason
               ? ` ${provider.unavailable_reason}`
               : ""}
           </ItemDescription>
+          {connections.length > 0 ? (
+            <ul className="mt-2 flex w-full flex-col gap-1.5">
+              {connections.map((connection) => {
+                const isUnlinking =
+                  disconnectConnectionMutation.isPending &&
+                  disconnectConnectionMutation.variables === connection.id;
+                return (
+                  <li
+                    key={connection.id}
+                    className="flex w-full items-center gap-2 rounded-md border px-2 py-1"
+                  >
+                    <span className="min-w-0 flex-1 truncate text-sm">
+                      {getConnectionLabel(connection) ?? connection.id}
+                    </span>
+                    <Badge
+                      variant={
+                        connection.status === "connected"
+                          ? "default"
+                          : "outline"
+                      }
+                      className={cn(
+                        connection.status !== "connected" &&
+                          "text-muted-foreground",
+                      )}
+                    >
+                      {getConnectionStatusLabel(connection, t)}
+                    </Badge>
+                    {connection.status !== "revoked" ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2"
+                        disabled={isUnlinking}
+                        onClick={() => unlinkConnection(connection)}
+                      >
+                        {isUnlinking ? (
+                          <LoaderCircleIcon className="animate-spin" />
+                        ) : (
+                          <UnplugIcon />
+                        )}
+                        {t.channels.unlink}
+                      </Button>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
           <ChannelScheduledUpdates
             provider={provider}
             connected={isConnected}
@@ -223,95 +320,68 @@ function ChannelProviderItem({
           />
         </ItemContent>
         <ItemActions className="ml-auto">
+          {provider.configured && canEditRuntimeConfig ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isConnecting || isDisconnectingProvider}
+              onClick={openSetup}
+            >
+              {isConnecting ? (
+                <LoaderCircleIcon className="animate-spin" />
+              ) : (
+                <PlugIcon />
+              )}
+              {t.channels.modify}
+            </Button>
+          ) : null}
           {isConnected ? (
-            <>
-              {canEditRuntimeConfig ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={isConnecting || isDisconnecting}
-                  onClick={openSetup}
-                >
-                  {isConnecting ? (
-                    <LoaderCircleIcon className="animate-spin" />
-                  ) : (
-                    <PlugIcon />
-                  )}
-                  {t.channels.modify}
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={isDisconnecting}
-                onClick={() => {
-                  void disconnectProviderMutation
-                    .mutateAsync(provider.provider)
-                    .then(() => {
-                      toast.success(t.channels.revoked);
-                    })
-                    .catch((error) => {
-                      toast.error(
-                        error instanceof Error
-                          ? error.message
-                          : t.channels.unavailable,
-                      );
-                    });
-                }}
-              >
-                {isDisconnecting ? (
-                  <LoaderCircleIcon className="animate-spin" />
-                ) : (
-                  <UnplugIcon />
-                )}
-                {t.channels.disconnect}
-              </Button>
-            </>
-          ) : (
-            <>
-              {provider.configured && canEditRuntimeConfig ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={isConnecting || isDisconnecting}
-                  onClick={openSetup}
-                >
-                  {t.channels.modify}
-                </Button>
-              ) : null}
-              <Button
-                type="button"
-                size="sm"
-                disabled={isConnecting}
-                title={unavailableReason}
-                onClick={() => {
-                  if (providerNeedsRuntimeConfig(provider)) {
-                    openSetup();
-                    return;
-                  }
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={isDisconnectingProvider}
+              onClick={disableProvider}
+            >
+              {isDisconnectingProvider ? (
+                <LoaderCircleIcon className="animate-spin" />
+              ) : (
+                <UnplugIcon />
+              )}
+              {t.channels.disableChannel}
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            size="sm"
+            disabled={isConnecting}
+            title={unavailableReason}
+            onClick={() => {
+              if (providerNeedsRuntimeConfig(provider)) {
+                openSetup();
+                return;
+              }
 
-                  if (!canConnect) {
-                    toast.error(unavailableReason ?? t.channels.unavailable);
-                    return;
-                  }
+              if (!canConnect) {
+                toast.error(unavailableReason ?? t.channels.unavailable);
+                return;
+              }
 
-                  startConnect(provider);
-                }}
-              >
-                {isConnecting ? (
-                  <LoaderCircleIcon className="animate-spin" />
-                ) : (
-                  <PlugIcon />
-                )}
-                {connection?.status === "revoked"
-                  ? t.channels.reconnect
-                  : t.channels.connect}
-              </Button>
-            </>
-          )}
+              startConnect(provider);
+            }}
+          >
+            {isConnecting ? (
+              <LoaderCircleIcon className="animate-spin" />
+            ) : (
+              <PlugIcon />
+            )}
+            {isConnected
+              ? t.channels.addConnection
+              : representativeConnection?.status === "revoked"
+                ? t.channels.reconnect
+                : t.channels.connect}
+          </Button>
         </ItemActions>
       </Item>
       <ChannelRuntimeConfigDialog
@@ -374,11 +444,13 @@ export function ChannelsSettingsPage() {
   const error = providersError ?? connectionsError;
   const visibleProviders = providers.filter((provider) => provider.enabled);
 
-  const connectionByProvider = new Map<string, ChannelConnection>();
+  const connectionsByProvider = new Map<string, ChannelConnection[]>();
   for (const connection of connections) {
-    const existing = connectionByProvider.get(connection.provider);
-    if (!existing || connection.status === "connected") {
-      connectionByProvider.set(connection.provider, connection);
+    const existing = connectionsByProvider.get(connection.provider);
+    if (existing) {
+      existing.push(connection);
+    } else {
+      connectionsByProvider.set(connection.provider, [connection]);
     }
   }
 
@@ -405,7 +477,7 @@ export function ChannelsSettingsPage() {
             <ChannelProviderItem
               key={provider.provider}
               provider={provider}
-              connection={connectionByProvider.get(provider.provider)}
+              connections={connectionsByProvider.get(provider.provider) ?? []}
             />
           ))}
         </div>

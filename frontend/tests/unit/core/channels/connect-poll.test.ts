@@ -78,6 +78,48 @@ describe("startConnectionPoll", () => {
     expect(fetchConnections).toHaveBeenCalledTimes(1);
   });
 
+  test("ignores a connection that was already connected when the attempt began", async () => {
+    const workspaceA = {
+      ...connection("slack", "connected"),
+      id: "workspace-a",
+    };
+    const fetchConnections = rs.fn(async () => [workspaceA]);
+    const onConnected = rs.fn();
+
+    startConnectionPoll({
+      provider: "slack",
+      expiresInSeconds: 600,
+      fetchConnections,
+      onConnected,
+      intervalMs: 1000,
+      initialConnections: [workspaceA],
+    });
+
+    // Workspace A satisfies "provider has a connected row", but it belongs to
+    // the previous binding, not this attempt.
+    await rs.advanceTimersByTimeAsync(1000);
+    expect(fetchConnections).toHaveBeenCalledTimes(1);
+    expect(onConnected).not.toHaveBeenCalled();
+
+    const workspaceB = {
+      ...connection("slack", "pending"),
+      id: "workspace-b",
+    };
+    fetchConnections.mockResolvedValue([workspaceA, workspaceB]);
+    await rs.advanceTimersByTimeAsync(1000);
+    expect(onConnected).not.toHaveBeenCalled();
+
+    fetchConnections.mockResolvedValue([
+      workspaceA,
+      { ...workspaceB, status: "connected" },
+    ]);
+    await rs.advanceTimersByTimeAsync(1000);
+    expect(onConnected).toHaveBeenCalledTimes(1);
+
+    await rs.advanceTimersByTimeAsync(5000);
+    expect(onConnected).toHaveBeenCalledTimes(1);
+  });
+
   test("a non-finite expires_in falls back to a finite deadline and terminates", async () => {
     const fetchConnections = rs.fn(async () => [
       connection("telegram", "pending"),

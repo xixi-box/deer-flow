@@ -66,10 +66,7 @@ function ChannelBindingCode({
     copyFailed,
     reportCopy,
     retry,
-  } = useBindingCode({
-    provider: provider.provider,
-    alreadyConnected: provider.connection_status === "connected",
-  });
+  } = useBindingCode({ provider: provider.provider });
   // The server caps unused codes per app; its English detail is not shown.
   const tooManyCodes = error instanceof GatewayApiError && error.status === 429;
   const errorDetail =

@@ -1606,6 +1606,10 @@ export interface Translations {
     modify: string;
     reconnect: string;
     disconnect: string;
+    addConnection: string;
+    unlink: string;
+    disableChannel: string;
+    disableConfirm: (name: string) => string;
     connected: string;
     notConnected: string;
     pending: string;

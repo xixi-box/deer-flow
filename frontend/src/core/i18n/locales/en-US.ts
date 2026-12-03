@@ -1898,6 +1898,11 @@ export const enUS: Translations = {
     modify: "Modify",
     reconnect: "Reconnect",
     disconnect: "Disconnect",
+    addConnection: "Add connection",
+    unlink: "Unlink my account",
+    disableChannel: "Disable channel",
+    disableConfirm: (name: string) =>
+      `Disable ${name} for everyone? This stops the bot and unlinks every connected account.`,
     connected: "Connected",
     notConnected: "Not connected",
     pending: "Pending",

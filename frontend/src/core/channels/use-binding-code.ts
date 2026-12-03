@@ -1,14 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import {
-  connectChannelProvider,
-  listChannelConnections,
-  listChannelProviders,
-} from "./api";
+import { connectChannelProvider, listChannelConnections } from "./api";
 import { startConnectionPoll, type ConnectPollHandle } from "./connect-poll";
 import { channelConnectionsQueryKey, channelProviderQueryKey } from "./hooks";
-import type { ChannelProviderId } from "./types";
+import type { ChannelConnection, ChannelProviderId } from "./types";
 
 /** A binding code shown to the user, with the moment it stops working. */
 export type PendingBindingCode = {
@@ -78,28 +74,21 @@ export function useBindingCode({
     // second code.
     const start = setTimeout(() => {
       void (async () => {
-        // The caller's provider can be stale (a runtime-setup response does
-        // not include existing user bindings), so check before minting.
-        const current = await queryClient.fetchQuery({
-          queryKey: channelProviderQueryKey,
-          queryFn: listChannelProviders,
-          staleTime: 0,
-        });
-        if (stopped) return;
-        if (
-          current.providers.some(
-            (item) =>
-              item.provider === provider &&
-              item.connection_status === "connected",
-          )
-        ) {
-          connected();
-          return;
-        }
         // Keep a command the user may already have copied, with its original
         // deadline, instead of sending them back for another one.
         let nextBinding = bindingToResume;
+        let initialConnections: ChannelConnection[] = [];
         if (!nextBinding || nextBinding.expiresAt <= Date.now()) {
+          // A provider-level "connected" status describes the user's existing
+          // account, not this new attempt. Snapshot the rows first so polling
+          // cannot complete on an earlier account or workspace; always mint a
+          // fresh code so a second connection can be added.
+          initialConnections = await queryClient.fetchQuery({
+            queryKey: channelConnectionsQueryKey,
+            queryFn: listChannelConnections,
+            staleTime: 0,
+          });
+          if (stopped) return;
           const result = await connectChannelProvider(provider);
           const lifetime =
             Number.isFinite(result.expires_in) && result.expires_in > 0
@@ -131,6 +120,7 @@ export function useBindingCode({
               queryFn: listChannelConnections,
               staleTime: 0,
             }),
+          initialConnections,
           onConnected: connected,
         });
       })().catch((reason: unknown) => {

@@ -57,6 +57,7 @@ function mount(onConfigured = rs.fn()) {
 }
 
 beforeEach(() => {
+  rs.mocked(listChannelConnections).mockResolvedValue([]);
   rs.mocked(startWechatQRLogin).mockResolvedValue(session);
   rs.mocked(pollWechatQRLogin).mockResolvedValue({
     ...session,
@@ -356,6 +357,7 @@ it("restarts scanning while keeping the unexpired phone command and ignoring an 
   });
   let resolveOldPoll!: (connections: []) => void;
   rs.mocked(listChannelConnections)
+    .mockResolvedValueOnce([])
     .mockReturnValueOnce(
       new Promise((resolve) => {
         resolveOldPoll = resolve;
@@ -378,7 +380,8 @@ it("restarts scanning while keeping the unexpired phone command and ignoring an 
   await act(() => rs.advanceTimersByTimeAsync(1));
   expect(screen.getByText("/connect copied-to-phone")).toBeTruthy();
   await act(() => rs.advanceTimersByTimeAsync(2000));
-  expect(listChannelConnections).toHaveBeenCalledTimes(1);
+  // One snapshot before minting, then the in-flight poll for this attempt.
+  expect(listChannelConnections).toHaveBeenCalledTimes(2);
   fireEvent.click(screen.getByRole("button", { name: "Scan again" }));
   await act(() => rs.advanceTimersByTimeAsync(1));
   expect(screen.getByTitle("WeChat login QR code")).toBeTruthy();
@@ -388,7 +391,7 @@ it("restarts scanning while keeping the unexpired phone command and ignoring an 
     resolveOldPoll([]);
   });
   await act(() => rs.advanceTimersByTimeAsync(2500));
-  expect(listChannelConnections).toHaveBeenCalledTimes(1);
+  expect(listChannelConnections).toHaveBeenCalledTimes(2);
   expect(screen.getByTitle("WeChat login QR code")).toBeTruthy();
   rs.mocked(pollWechatQRLogin).mockResolvedValue({
     ...session,

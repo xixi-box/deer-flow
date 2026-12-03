@@ -1783,6 +1783,11 @@ export const zhCN: Translations = {
     modify: "修改",
     reconnect: "重新连接",
     disconnect: "断开连接",
+    addConnection: "添加连接",
+    unlink: "解绑我的账号",
+    disableChannel: "停用此渠道",
+    disableConfirm: (name: string) =>
+      `停用 ${name}？机器人将停止运行，并解绑所有已连接的账号。`,
     connected: "已连接",
     notConnected: "未连接",
     pending: "待完成",

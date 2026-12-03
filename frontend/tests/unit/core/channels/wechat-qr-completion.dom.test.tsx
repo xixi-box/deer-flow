@@ -103,16 +103,18 @@ it("shows a stable success step when no user binding is required", async () => {
 it("shows success when the provider connects before the binding poll finishes", async () => {
   rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   let finishPoll!: (connections: ChannelConnection[]) => void;
-  rs.mocked(listChannelConnections).mockReturnValueOnce(
-    new Promise((resolve) => {
-      finishPoll = resolve;
-    }),
-  );
+  rs.mocked(listChannelConnections)
+    .mockResolvedValueOnce([])
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishPoll = resolve;
+      }),
+    );
   const { onDone, updateConnection } = mount();
   await act(() => rs.advanceTimersByTimeAsync(1));
   expect(screen.getByText("/connect demo")).toBeTruthy();
   await act(() => rs.advanceTimersByTimeAsync(2000));
-  expect(listChannelConnections).toHaveBeenCalledTimes(1);
+  expect(listChannelConnections).toHaveBeenCalledTimes(2);
 
   updateConnection(true);
   expect(screen.getByText("WeChat is connected")).toBeTruthy();
@@ -123,7 +125,7 @@ it("shows success when the provider connects before the binding poll finishes", 
   await act(async () => finishPoll([]));
   await act(() => rs.advanceTimersByTimeAsync(600_000));
   expect(screen.getByText("WeChat is connected")).toBeTruthy();
-  expect(listChannelConnections).toHaveBeenCalledTimes(1);
+  expect(listChannelConnections).toHaveBeenCalledTimes(2);
   expect(connectChannelProvider).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Done" }));
   expect(onDone).toHaveBeenCalledTimes(1);
@@ -147,7 +149,9 @@ it("keeps success when the provider connects while a binding request is pending"
   await act(() => rs.advanceTimersByTimeAsync(600_000));
   expect(screen.getByText("WeChat is connected")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Done" })).toBeTruthy();
-  expect(listChannelConnections).not.toHaveBeenCalled();
+  // Only the snapshot before minting; no poll started while the bind request
+  // is still pending.
+  expect(listChannelConnections).toHaveBeenCalledTimes(1);
 });
 
 it("retries account binding without asking the user to scan again", async () => {

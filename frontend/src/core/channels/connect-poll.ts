@@ -14,6 +14,12 @@ export interface ConnectPollOptions {
   expiresInSeconds: number;
   /** Fetch the latest connections — the single source of truth for "connected". */
   fetchConnections: () => Promise<ChannelConnection[]>;
+  /**
+   * The connections that existed when this binding attempt began. A row that
+   * was already connected then belongs to an earlier attempt and must not
+   * complete this one.
+   */
+  initialConnections?: readonly ChannelConnection[];
   /** Invoked once when the provider's connection resolves to "connected". */
   onConnected: () => void;
   intervalMs?: number;
@@ -21,9 +27,12 @@ export interface ConnectPollOptions {
 }
 
 /**
- * Poll the connections endpoint until the given provider reports `connected`
- * or the bind window elapses. Returns a handle whose `cancel()` stops the loop
- * (used to dedup repeated connects and to clean up on unmount).
+ * Poll the connections endpoint until this attempt's connection reports
+ * `connected` or the bind window elapses. Connections that were already
+ * connected at the start are ignored, so adding a second account or workspace
+ * does not complete on the first existing row. Returns a handle whose
+ * `cancel()` stops the loop (used to dedup repeated connects and to clean up
+ * on unmount).
  *
  * Only the connections endpoint is polled; `onConnected` lets the caller refresh
  * derived provider state exactly once when the bind lands, instead of fetching
@@ -36,11 +45,17 @@ export function startConnectionPoll(
     provider,
     expiresInSeconds,
     fetchConnections,
+    initialConnections = [],
     onConnected,
     intervalMs = CONNECT_POLL_INTERVAL_MS,
     now = Date.now,
   } = options;
 
+  const alreadyConnected = new Set(
+    initialConnections
+      .filter((item) => item.status === "connected")
+      .map((item) => item.id),
+  );
   const expires =
     Number.isFinite(expiresInSeconds) && expiresInSeconds > 0
       ? expiresInSeconds
@@ -70,7 +85,10 @@ export function startConnectionPoll(
             return;
           }
           const connected = connections.some(
-            (item) => item.provider === provider && item.status === "connected",
+            (item) =>
+              item.provider === provider &&
+              item.status === "connected" &&
+              !alreadyConnected.has(item.id),
           );
           if (connected) {
             onConnected();

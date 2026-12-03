@@ -46,7 +46,10 @@ afterEach(() => {
   rs.resetAllMocks();
 });
 
-function mount(provider = "discord") {
+function mount(
+  provider = "discord",
+  options: { alreadyConnected?: boolean } = {},
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -55,7 +58,9 @@ function mount(provider = "discord") {
       <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     </StrictMode>
   );
-  return renderHook(() => useBindingCode({ provider }), { wrapper });
+  return renderHook(() => useBindingCode({ provider, ...options }), {
+    wrapper,
+  });
 }
 
 it("binds the requested provider and ignores other apps' connections", async () => {
@@ -78,7 +83,7 @@ it("binds the requested provider and ignores other apps' connections", async () 
   expect(result.current.stage).toBe("connected");
 });
 
-it("mints no code when the provider already reports a connection", async () => {
+it("mints no code when the caller already knows it is connected", async () => {
   rs.mocked(listChannelProviders).mockResolvedValue({
     enabled: true,
     providers: [
@@ -88,19 +93,66 @@ it("mints no code when the provider already reports a connection", async () => {
       } as ChannelProvider,
     ],
   });
-  const { result } = mount();
+  const { result } = mount("discord", { alreadyConnected: true });
   await act(() => rs.advanceTimersByTimeAsync(1));
   expect(result.current.stage).toBe("connected");
   expect(connectChannelProvider).not.toHaveBeenCalled();
 });
 
+it("keeps a new attempt pending while an earlier workspace is connected", async () => {
+  const workspaceA = {
+    id: "workspace-a",
+    provider: "discord",
+    status: "connected",
+    scopes: [],
+    metadata: {},
+  } as ChannelConnection;
+  rs.mocked(listChannelProviders).mockResolvedValue({
+    enabled: true,
+    providers: [
+      {
+        provider: "discord",
+        connection_status: "connected",
+      } as ChannelProvider,
+    ],
+  });
+  rs.mocked(listChannelConnections).mockResolvedValue([workspaceA]);
+  rs.mocked(connectChannelProvider).mockResolvedValue(minted("workspace-b"));
+
+  const { result } = mount();
+  await act(() => rs.advanceTimersByTimeAsync(1));
+  // An existing workspace must not suppress minting the new attempt's code.
+  expect(connectChannelProvider).toHaveBeenCalledExactlyOnceWith("discord");
+  expect(result.current.stage).toBe("binding");
+  expect(result.current.command).toBe("/connect workspace-b");
+
+  // Polling sees only the earlier workspace: the new attempt is still pending.
+  await act(() => rs.advanceTimersByTimeAsync(2000));
+  expect(result.current.stage).toBe("binding");
+
+  rs.mocked(listChannelConnections).mockResolvedValue([
+    workspaceA,
+    {
+      id: "workspace-b",
+      provider: "discord",
+      status: "connected",
+      scopes: [],
+      metadata: {},
+    } as ChannelConnection,
+  ]);
+  await act(() => rs.advanceTimersByTimeAsync(2000));
+  expect(result.current.stage).toBe("connected");
+});
+
 it("stops polling when the caller unmounts", async () => {
   const { unmount } = mount();
   await act(() => rs.advanceTimersByTimeAsync(2000));
-  expect(listChannelConnections).toHaveBeenCalledTimes(1);
+  const callsBeforeUnmount = rs.mocked(listChannelConnections).mock.calls
+    .length;
+  expect(callsBeforeUnmount).toBeGreaterThan(0);
   unmount();
   await act(() => rs.advanceTimersByTimeAsync(10_000));
-  expect(listChannelConnections).toHaveBeenCalledTimes(1);
+  expect(listChannelConnections).toHaveBeenCalledTimes(callsBeforeUnmount);
 });
 
 it("starts every new code uncopied", async () => {
