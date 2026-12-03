@@ -238,7 +238,50 @@ keep:
 keep:
   type: fraction
   value: 0.3
+
+# Keep the three most recent completed user turns plus the current turn
+keep:
+  type: turns
+  value: 3
 ```
+
+### Per-agent context window and retention
+
+A custom agent's `config.yaml` may narrow the context available to that agent and
+override the deployment compaction policy. Both settings are optional; omitting
+either inherits the deployment behavior above.
+
+```yaml
+# users/{user_id}/agents/{name}/config.yaml
+context_window_tokens: 32768   # effective total window (prompt + completion)
+summarization:
+  trigger:
+    - type: fraction
+      value: 0.8
+  keep:
+    type: turns
+    value: 3
+```
+
+- `context_window_tokens` is resolved after the run model is chosen and capped at
+  that model's declared `context_window`. It changes only the compaction budget,
+  not the model's advertised native capacity. The configured per-call output cap
+  (`model_settings.max_tokens` or the model profile's `max_tokens`) is reserved
+  when deriving the usable prompt budget.
+- `summarization.trigger` and `summarization.keep` override the corresponding
+  deployment fields independently. An absolute token trigger is clamped to the
+  effective prompt budget, and a budget token trigger is added when the configured
+  clauses could otherwise compact later. This keeps a narrow agent from waiting
+  for a threshold sized for a larger model.
+- `keep: {type: turns, value: N}` retains up to `N` completed user turns plus the
+  current user request. A turn starts at a genuine user message and includes its
+  assistant and tool exchanges. If those turns exceed the usable prompt budget,
+  the oldest complete turns are compacted first; the current request and its
+  AI/tool pairs are preserved.
+- Automatic compaction, subagent compaction where a custom agent's model is the
+  run model, and manual `/compact` all use the same resolved policy. Changing the
+  agent changes future compactions on the thread; already-compacted history stays
+  compacted.
 
 #### `trim_tokens_to_summarize`
 - **Type**: Integer or null

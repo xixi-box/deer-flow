@@ -13,9 +13,11 @@ import unicodedata
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
 
+from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.paths import get_paths
+from deerflow.config.summarization_config import ContextSize
 from deerflow.knowledge_scope import KnowledgeScope
 from deerflow.runtime.user_context import get_effective_user_id
 
@@ -248,6 +250,35 @@ class AgentModelSettings(BaseModel):
     )
 
 
+class AgentSummarizationConfig(BaseModel):
+    """Per-agent compaction policy layered over the deployment default.
+
+    Both fields are optional and inherit ``AppConfig.summarization`` when
+    omitted. The effective context window is a separate field on
+    :class:`AgentConfig`; it sizes this policy without changing the selected
+    model's advertised capacity.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    trigger: ContextSize | list[ContextSize] | None = Field(
+        default=None,
+        description="Thresholds that trigger compaction for this agent. None inherits the deployment trigger.",
+    )
+    keep: ContextSize | None = Field(
+        default=None,
+        description="History retained after compaction for this agent. None inherits the deployment keep policy. A 'turns' value retains that many completed user turns plus the current turn.",
+    )
+
+    @field_validator("trigger")
+    @classmethod
+    def _trigger_cannot_use_turns(cls, value: ContextSize | list[ContextSize] | None) -> ContextSize | list[ContextSize] | None:
+        clauses = value if isinstance(value, list) else ([] if value is None else [value])
+        if any(clause.type == "turns" for clause in clauses):
+            raise ValueError("summarization.trigger does not support type 'turns'; use type 'tokens', 'messages' or 'fraction'")
+        return value
+
+
 class AgentConfig(BaseModel):
     """Configuration for a custom agent."""
 
@@ -277,6 +308,17 @@ class AgentConfig(BaseModel):
     # Per-agent LLM sampling overrides (temperature / max_tokens) layered on top
     # of the referenced model profile. None = no overrides (issue #4336).
     model_settings: AgentModelSettings | None = None
+    # Effective total context window for this agent, in tokens. When set it is
+    # capped at the selected model's native `context_window` and the response
+    # cap is reserved before resolving the usable prompt budget. None inherits
+    # the model's native capacity and the deployment summarization behavior.
+    context_window_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        description="Effective total context window in tokens for this agent (prompt + completion). Capped at the selected model's known capacity. None inherits the model's native capacity.",
+    )
+    # Per-agent compaction overrides. None inherits the deployment policy.
+    summarization: AgentSummarizationConfig | None = None
     # Per-agent thinking-mode default. None = do not override the runtime
     # default (a request-supplied thinking flag still wins over this).
     thinking_enabled: bool | None = None
@@ -290,6 +332,11 @@ class AgentConfig(BaseModel):
     # webhook events from the gateway dispatcher. None means "no GitHub
     # integration", which is the case for every existing agent.
     github: GitHubAgentConfig | None = None
+
+    @field_validator("context_window_tokens", mode="before")
+    @classmethod
+    def _reject_boolean_context_window(cls, value: object, info: ValidationInfo) -> object:
+        return reject_boolean(value, info, kind="an integer")
 
 
 # Fields explicitly managed by agent-update surfaces. Anything else declared

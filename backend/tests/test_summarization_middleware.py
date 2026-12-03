@@ -22,6 +22,7 @@ from deerflow.agents.memory.summarization_hook import memory_flush_hook
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, DynamicContextMiddleware, is_dynamic_context_reminder
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware, SummarizationEvent, SummaryGenerationError, create_summarization_middleware
 from deerflow.agents.thread_state import ThreadState
+from deerflow.config.agents_config import AgentConfig
 from deerflow.config.app_config import AppConfig
 from deerflow.config.memory_config import MemoryConfig
 from deerflow.config.model_config import ModelConfig, ReasoningCapabilities
@@ -1984,6 +1985,127 @@ def test_factory_wiring_context_window_to_fraction_trigger_end_to_end() -> None:
 
     assert middleware is not None  # on main this raises: no profile without the factory translation
     assert middleware.model.profile == {"max_input_tokens": 65_536}
+
+
+def test_per_agent_context_window_drives_compaction_independently(monkeypatch) -> None:
+    """Two agents on one 128k model compact at their own effective windows.
+
+    The agents share ``shared-128k`` and differ only in ``context_window_tokens``
+    and a per-agent ``keep: {type: turns}``. On base the agent fields are ignored:
+    both inherit the model-native 128k profile, the deployment trigger is null,
+    and neither compacts. The narrowed agent must compact the completed turns
+    while the wide agent leaves history intact, and the current user request must
+    survive verbatim.
+    """
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+    from deerflow.agents.middlewares import summarization_middleware as summarization_module
+
+    model = ModelConfig(
+        name="shared-128k",
+        display_name="shared-128k",
+        description=None,
+        use="langchain_openai:ChatOpenAI",
+        model="shared-128k",
+        context_window=128_000,
+        max_tokens=8_000,
+    )
+    app_config = AppConfig(
+        models=[model],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        summarization=SummarizationConfig(enabled=True, trigger=None),
+        memory=MemoryConfig(enabled=False),
+    )
+    agents = {
+        "extract": AgentConfig(**{"name": "extract", "model": "shared-128k", "context_window_tokens": 32_000, "summarization": {"keep": {"type": "turns", "value": 1}}}),
+        "research": AgentConfig(**{"name": "research", "model": "shared-128k", "context_window_tokens": 96_000, "summarization": {"keep": {"type": "turns", "value": 1}}}),
+    }
+
+    import deerflow.tools as tools_module
+
+    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda name, **_kw: agents[name])
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", lambda **kwargs: "system prompt")
+    monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: _StaticChatModel(text="run", profile={"max_input_tokens": 128_000}))
+    monkeypatch.setattr(summarization_module, "create_chat_model", lambda **kwargs: _StaticChatModel(text="summary", profile={"max_input_tokens": 128_000}))
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+
+    captured: dict[str, list] = {}
+
+    def _capture_agent(*, middleware, **kwargs):
+        captured["middleware"] = middleware
+        return kwargs
+
+    monkeypatch.setattr(lead_agent_module, "create_agent", _capture_agent)
+
+    def _compact_for(agent_name: str):
+        lead_agent_module._make_lead_agent({"context": {"agent_name": agent_name, "model_name": "shared-128k"}}, app_config=app_config)
+        return next(middleware for middleware in captured["middleware"] if isinstance(middleware, DeerFlowSummarizationMiddleware))
+
+    narrow = _compact_for("extract")
+    wide = _compact_for("research")
+
+    # The effective window is a compaction-only prompt budget: the model keeps
+    # its advertised native capacity, and the response cap is reserved.
+    assert narrow.model.profile["max_input_tokens"] == 32_000 - 8_000
+    assert wide.model.profile["max_input_tokens"] == 96_000 - 8_000
+    assert narrow.keep == ("turns", 1)
+    assert wide.keep == ("turns", 1)
+
+    def _trigger_clauses(trigger):
+        return list(trigger) if isinstance(trigger, list) else [trigger]
+
+    assert ("tokens", 24_000) in _trigger_clauses(narrow.trigger)
+    assert ("tokens", 88_000) in _trigger_clauses(wide.trigger)
+
+    current_request = "CURRENT REQUEST: keep this question verbatim"
+    messages = [
+        HumanMessage(content="first completed turn"),
+        AIMessage(content="first answer " * 250),
+        HumanMessage(content="second completed turn"),
+        AIMessage(content="second answer " * 250, id="second-answer"),
+        HumanMessage(content=current_request, id="current-request"),
+    ]
+    for index in range(8):
+        messages.append(AIMessage(content="", tool_calls=[{"name": "read_file", "id": f"call-{index}", "args": {"path": "f"}}]))
+        messages.append(ToolMessage(content="r" * 2_800, tool_call_id=f"call-{index}"))
+
+    # Deterministic counting keeps the scenario above the narrow budget but below
+    # the wide one, independent of provider tokenizer heuristics.
+    for middleware in (narrow, wide):
+        middleware.token_counter = lambda state_messages: sum(len(str(message.content)) for message in state_messages)
+
+    narrow_result = narrow.before_model({"messages": list(messages)}, _runtime())
+    wide_result = wide.before_model({"messages": list(messages)}, _runtime())
+
+    assert narrow_result is not None
+    assert wide_result is None
+    preserved = [message for message in narrow_result["messages"] if not isinstance(message, RemoveMessage)]
+    assert any(isinstance(message, HumanMessage) and message.content == current_request for message in preserved)
+    assert all(message.content != "first completed turn" for message in preserved)
+
+
+def test_turns_keep_budget_compacts_an_oversized_current_turn() -> None:
+    """A single long tool turn still compacts without dropping the current request."""
+    middleware = DeerFlowSummarizationMiddleware(
+        model=_StaticChatModel(text="summary"),
+        trigger=("tokens", 100),
+        keep=("turns", 3),
+        context_window_tokens=100,
+        token_counter=lambda state_messages: sum(len(str(message.content)) for message in state_messages),
+    )
+    current_request = "the active question"
+    messages = [HumanMessage(content=current_request, id="current")]
+    for index in range(8):
+        messages.append(AIMessage(content="", tool_calls=[{"name": "read_file", "id": f"call-{index}", "args": {}}]))
+        messages.append(ToolMessage(content="r" * 40, tool_call_id=f"call-{index}"))
+
+    result = middleware.before_model({"messages": messages}, _runtime())
+
+    assert result is not None
+    preserved = [message for message in result["messages"] if not isinstance(message, RemoveMessage)]
+    assert any(isinstance(message, HumanMessage) and message.content == current_request for message in preserved)
+    assert all(isinstance(message, ToolMessage) or isinstance(message.content, str) for message in preserved)
 
 
 class _RaisingTextResponse:

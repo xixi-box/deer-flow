@@ -84,12 +84,17 @@ def _create_compaction_middleware(
     keep: tuple[str, int | float] | None,
     run_model_name: str | None = None,
     skip_memory_flush: bool = False,
+    agent_config: object | None = None,
 ) -> DeerFlowSummarizationMiddleware:
+    model_settings = getattr(agent_config, "model_settings", None) if agent_config is not None else None
     middleware = create_summarization_middleware(
         app_config=app_config,
         keep=keep,
         run_model_name=run_model_name,
         skip_memory_flush=skip_memory_flush,
+        context_window_tokens=getattr(agent_config, "context_window_tokens", None) if agent_config is not None else None,
+        agent_summarization=getattr(agent_config, "summarization", None) if agent_config is not None else None,
+        output_token_reserve=getattr(model_settings, "max_tokens", None) if model_settings is not None else None,
     )
     if middleware is None:
         raise ContextCompactionDisabled("Context compaction is disabled.")
@@ -223,6 +228,7 @@ async def compact_thread_context(
         keep=keep,
         run_model_name=run_model_name,
         skip_memory_flush=not (memory_enabled and memory_flush),
+        agent_config=agent_config,
     )
 
     channel_values = snapshot.values or {}

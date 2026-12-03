@@ -31,7 +31,7 @@ from deerflow.agents.middlewares.model_length_termination_detectors import Ollam
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
 from deerflow.config.app_config import get_app_config
-from deerflow.config.summarization_config import DEFAULT_KEEP
+from deerflow.config.summarization_config import DEFAULT_KEEP, ContextSize, resolve_effective_prompt_budget
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
@@ -198,9 +198,22 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         anchor_model_name: str | None = _UNSET,  # type: ignore[assignment]
         prebuilt_models: Mapping[str | None, Any | None] | None = None,
         extensions=None,
+        context_window_tokens: int | None = None,
         **kwargs,
     ) -> None:
+        # LangChain's parent does not know the "turns" retention mode. Translate
+        # it to a supported tuple for construction, then expose the real policy
+        # on ``self.keep``; this class owns the turn-boundary cutoff below.
+        keep_turns: int | None = None
+        keep = kwargs.get("keep")
+        if isinstance(keep, tuple) and keep[0] == "turns":
+            keep_turns = int(keep[1])
+            kwargs["keep"] = DEFAULT_KEEP
         super().__init__(*args, **kwargs)
+        if keep_turns is not None:
+            self.keep = ("turns", keep_turns)
+        self._keep_turns = keep_turns
+        self.context_window_tokens = context_window_tokens
         run_model = self.model
         seen_bindings: set[int] = set()
         while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
@@ -276,6 +289,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         return {
             "trigger": plain_size(self.trigger),
             "keep": plain_size(self.keep),
+            "context_window_tokens": self.context_window_tokens,
             "trim_tokens_to_summarize": self.trim_tokens_to_summarize,
             "source_coverage": "chronological_chunks",
             "max_summary_chunks": _MAX_SUMMARY_CHUNKS,
@@ -383,6 +397,78 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         built = await run_assembly(self._build_model, name)
         self._model_cache[name] = built
         return built
+
+    def _determine_cutoff_index(self, messages: list[AnyMessage]) -> int:
+        """Choose the retention boundary, including the per-agent turn mode."""
+        if not (isinstance(self.keep, tuple) and self.keep[0] == "turns"):
+            return super()._determine_cutoff_index(messages)
+        cutoff = self._turn_cutoff_index(messages, int(self.keep[1]))
+        return self._fit_cutoff_to_budget(messages, cutoff)
+
+    @staticmethod
+    def _turn_cutoff_index(messages: list[AnyMessage], keep_turns: int) -> int:
+        """Cut at the oldest completed user turn that must stay verbatim.
+
+        A turn starts at a genuine user input and includes everything until the
+        next genuine input. ``keep_turns`` bounds completed prior turns; the
+        current (latest) turn is retained in addition to them. Returning 0 keeps
+        all history because there is no older turn to compact.
+        """
+        user_starts = [index for index, message in enumerate(messages) if is_genuine_user_message(message)]
+        if not user_starts:
+            return 0
+        first_kept = len(user_starts) - keep_turns - 1
+        if first_kept <= 0:
+            return 0
+        return user_starts[first_kept]
+
+    def _fit_cutoff_to_budget(self, messages: list[AnyMessage], cutoff: int) -> int:
+        """Make the usable token budget win over turn retention when needed.
+
+        Advance the cutoff one complete turn at a time (oldest first) until the
+        retained suffix fits the effective prompt budget. If even the current
+        turn is too large, fall back to a token-based cutoff inside that turn;
+        the current user request itself is still rescued by id before removal.
+        """
+        budget = self.context_window_tokens
+        if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
+            return cutoff
+        if self.token_counter(messages[cutoff:]) <= budget:
+            return cutoff
+
+        # The turn policy is an upper bound, not a guarantee: even when every
+        # turn fits the configured count, the token budget may require dropping
+        # the oldest complete turns. Try each later turn boundary first.
+        all_user_starts = [index for index, message in enumerate(messages) if is_genuine_user_message(message)]
+        user_starts = [index for index in all_user_starts if index > cutoff]
+        for next_start in user_starts:
+            if self.token_counter(messages[next_start:]) <= budget:
+                return next_start
+
+        # No complete-turn boundary fits, including a single oversized current
+        # turn. Summarize its earliest tool exchanges while the current request
+        # is rescued by id (see ``_preserve_required_context``).
+        protected_start = user_starts[-1] if user_starts else (all_user_starts[-1] if all_user_starts else cutoff)
+        return self._token_cutoff_from(messages, protected_start, budget)
+
+    def _token_cutoff_from(self, messages: list[AnyMessage], start: int, budget: int) -> int:
+        """Return a safe cutoff at/after *start* whose suffix fits *budget*."""
+        suffix = messages[start:]
+        if self.token_counter(suffix) <= budget:
+            return start
+        if not suffix:
+            return start
+
+        left, right = 0, len(suffix)
+        candidate = len(suffix) - 1
+        while left < right:
+            mid = (left + right) // 2
+            if self._partial_token_counter(suffix[mid:]) <= budget:
+                candidate = mid
+                right = mid
+            else:
+                left = mid + 1
+        return self._find_safe_cutoff_point(messages, start + candidate)
 
     @override
     def _create_summary(self, messages_to_summarize: list[AnyMessage]) -> str | None:
@@ -1242,6 +1328,26 @@ def _build_summary_model(candidate_names: list[str | None], app_config: Any) -> 
     return None, None
 
 
+def _set_anchor_max_input_tokens(model: Any, budget: int) -> None:
+    """Attach a compaction-only prompt budget to the anchor's underlying model.
+
+    ``_build_summary_model`` tags its result with ``with_config``, which wraps a
+    provider model in ``RunnableBinding``. The parent profile lookup delegates
+    through that binding, but assignment must land on the bound model.
+    """
+    target = model
+    seen: set[int] = set()
+    while isinstance(target, RunnableBinding) and id(target) not in seen:
+        seen.add(id(target))
+        target = target.bound
+    inferred_profile = getattr(target, "profile", None)
+    profile = {**(inferred_profile if isinstance(inferred_profile, Mapping) else {}), "max_input_tokens": budget}
+    try:
+        target.profile = profile
+    except (AttributeError, ValueError):
+        object.__setattr__(target, "profile", profile)
+
+
 def _anchor_profile_max_input_tokens(model: Any) -> int | None:
     """Pre-construction mirror of the parent's ``_get_profile_limits`` validation.
 
@@ -1309,6 +1415,54 @@ def _drop_unusable_fraction_clauses(
     return (kept if isinstance(trigger, list) else kept[0]), new_keep, True
 
 
+def _context_size_tuple(value: ContextSize | tuple[str, int | float]) -> tuple[str, int | float]:
+    return value.to_tuple() if isinstance(value, ContextSize) else value
+
+
+def _resolve_policy_trigger(policy: Any | None, fallback: Any) -> Any:
+    """Return the agent's trigger override, else the deployment trigger."""
+    if policy is None:
+        return fallback
+    trigger = getattr(policy, "trigger", None)
+    return fallback if trigger is None else trigger
+
+
+def _trigger_to_tuples(trigger: Any) -> Any:
+    if trigger is None:
+        return None
+    if isinstance(trigger, list):
+        return [_context_size_tuple(item) for item in trigger]
+    return _context_size_tuple(trigger)
+
+
+def _cap_trigger_to_budget(trigger: Any, budget: int | None) -> Any:
+    """Ensure an enabled compaction trigger cannot fire later than *budget*.
+
+    Fraction clauses resolve against the effective profile already, so they are
+    bounded by the narrower window. Absolute token clauses are clamped to the
+    budget, and a token clause at the budget is added when the configured
+    clauses (for example messages-only) could otherwise postpone compaction.
+    OR semantics keeps any earlier trigger.
+    """
+    if budget is None:
+        return trigger
+    if trigger is None:
+        return ("tokens", budget)
+    clauses = list(trigger) if isinstance(trigger, list) else [trigger]
+    capped: list[tuple[str, int | float]] = []
+    bounded = False
+    for kind, value in clauses:
+        if kind == "tokens":
+            value = min(value, budget)
+            bounded = True
+        elif kind == "fraction":
+            bounded = True
+        capped.append((kind, value))
+    if not bounded:
+        capped.append(("tokens", budget))
+    return capped if isinstance(trigger, list) or len(capped) > 1 else capped[0]
+
+
 def create_summarization_middleware(
     *,
     app_config: Any | None = None,
@@ -1317,6 +1471,11 @@ def create_summarization_middleware(
     archive_task_history: bool = True,
     run_model_name: str | None = None,
     extensions=None,
+    context_window_tokens: int | None = None,
+    agent_summarization: Any | None = None,
+    model_config: Any | None = None,
+    output_token_reserve: int | None = None,
+    agent_config: Any | None = None,
 ) -> DeerFlowSummarizationMiddleware | None:
     """Create the configured summarization middleware.
 
@@ -1345,16 +1504,21 @@ def create_summarization_middleware(
     """
     resolved_app_config = app_config or get_app_config()
     config = resolved_app_config.summarization
+    if agent_config is not None:
+        if context_window_tokens is None:
+            context_window_tokens = getattr(agent_config, "context_window_tokens", None)
+        if agent_summarization is None:
+            agent_summarization = getattr(agent_config, "summarization", None)
+        if output_token_reserve is None:
+            model_settings = getattr(agent_config, "model_settings", None)
+            output_token_reserve = getattr(model_settings, "max_tokens", None) if model_settings is not None else None
 
     if not config.enabled:
         return None
+    if isinstance(keep, ContextSize):
+        keep = keep.to_tuple()
 
-    trigger = None
-    if config.trigger is not None:
-        if isinstance(config.trigger, list):
-            trigger = [item.to_tuple() for item in config.trigger]
-        else:
-            trigger = config.trigger.to_tuple()
+    trigger = _trigger_to_tuples(_resolve_policy_trigger(agent_summarization, config.trigger))
 
     default_name = resolved_app_config.models[0].name if getattr(resolved_app_config, "models", None) else None
     # The parent middleware uses one model for token counting and profile lookup.
@@ -1369,6 +1533,23 @@ def create_summarization_middleware(
     if anchor_model is None:
         logger.warning("Summarization is enabled but no run-profile model could be constructed; compaction is unavailable for this build")
         return None
+
+    resolved_model_config = model_config
+    if resolved_model_config is None and profile_name is not None:
+        resolved_model_config = resolved_app_config.get_model_config(profile_name)
+    native_window = getattr(resolved_model_config, "context_window", None) if resolved_model_config is not None else None
+    reserve = output_token_reserve
+    if reserve is None and resolved_model_config is not None:
+        extra = getattr(resolved_model_config, "model_extra", None) or {}
+        candidate = getattr(resolved_model_config, "max_tokens", None) if getattr(resolved_model_config, "max_tokens", None) is not None else extra.get("max_tokens")
+        reserve = candidate if isinstance(candidate, int) and not isinstance(candidate, bool) else None
+    effective_prompt_budget = resolve_effective_prompt_budget(context_window_tokens, native_window, reserve)
+    if effective_prompt_budget is not None:
+        # Scope the effective window to compaction only: the run model keeps its
+        # native advertised capacity, while fraction triggers/keep and the turn
+        # budget resolve against this narrower prompt budget.
+        _set_anchor_max_input_tokens(anchor_model, effective_prompt_budget)
+        trigger = _cap_trigger_to_budget(trigger, effective_prompt_budget)
 
     # A distinct explicit summary model owns generation only. Build it eagerly so
     # invalid provider/configuration errors remain visible at agent construction as
@@ -1395,7 +1576,9 @@ def create_summarization_middleware(
     # profile-less model instead of reporting "compaction is disabled". The factory
     # attaches a profile from a declared ``context_window``, so this path is
     # reached only when the model's capacity is genuinely unknown.
-    trigger, keep_tuple, has_usable_trigger = _drop_unusable_fraction_clauses(anchor_model, trigger, keep or config.keep.to_tuple())
+    policy_keep = getattr(agent_summarization, "keep", None) if agent_summarization is not None else None
+    keep_tuple = keep if keep is not None else _context_size_tuple(policy_keep) if policy_keep is not None else config.keep.to_tuple()
+    trigger, keep_tuple, has_usable_trigger = _drop_unusable_fraction_clauses(anchor_model, trigger, keep_tuple)
     if not has_usable_trigger:
         logger.warning(
             "Every configured summarization trigger is fraction-based but run model %r "
@@ -1428,4 +1611,5 @@ def create_summarization_middleware(
         anchor_model_name=anchor_name,
         prebuilt_models=prebuilt_models,
         extensions=extensions,
+        context_window_tokens=effective_prompt_budget,
     )

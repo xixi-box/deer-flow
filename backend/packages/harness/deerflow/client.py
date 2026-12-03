@@ -555,6 +555,7 @@ class DeerFlowClient:
                 authorization_provider=_authz_provider,
                 skill_authorization=skill_authorization,
                 subagent_execution_capacity=subagent_execution_capacity,
+                agent_config=agent_config,
             ),
             outcome=layer_one,
             context=cfg,

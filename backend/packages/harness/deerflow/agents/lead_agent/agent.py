@@ -340,18 +340,25 @@ def _create_summarization_middleware(
     run_model_name: str | None = None,
     skip_memory_flush: bool = False,
     extensions=None,
+    agent_config: object | None = None,
 ) -> DeerFlowSummarizationMiddleware | None:
     """Create and configure the summarization middleware from config.
 
     ``run_model_name`` is the resolved run model; it is the source of truth for
     ``model_name: null`` summarization and the explicit-summary-model fallback, so a
-    custom agent's model is used instead of ``config.models[0]``.
+    custom agent's model is used instead of ``config.models[0]``. The optional
+    ``agent_config`` supplies the agent's effective context window and compaction
+    overrides without changing the selected model's advertised capacity.
     """
+    model_settings = getattr(agent_config, "model_settings", None) if agent_config is not None else None
     return create_summarization_middleware(
         app_config=app_config,
         run_model_name=run_model_name,
         skip_memory_flush=skip_memory_flush,
         extensions=extensions,
+        context_window_tokens=getattr(agent_config, "context_window_tokens", None) if agent_config is not None else None,
+        agent_summarization=getattr(agent_config, "summarization", None) if agent_config is not None else None,
+        output_token_reserve=getattr(model_settings, "max_tokens", None) if model_settings is not None else None,
     )
 
 
@@ -498,6 +505,7 @@ def build_middlewares(
     skill_authorization=None,
     extensions=None,
     subagent_execution_capacity: int | None = None,
+    agent_config: object | None = None,
 ):
     """Build the lead-agent middleware chain based on runtime configuration.
 
@@ -635,6 +643,7 @@ def build_middlewares(
         run_model_name=model_name,
         skip_memory_flush=not memory_enabled,
         extensions=resolved_extensions,
+        agent_config=agent_config,
     )
     if summarization_middleware is not None:
         middlewares.append(summarization_middleware)
@@ -1292,6 +1301,7 @@ def _assemble_lead_agent(
             authorization_provider=_authz_provider,
             skill_authorization=skill_authorization,
             subagent_execution_capacity=subagent_execution_capacity,
+            agent_config=agent_config,
         )
         middlewares, declared_authorized = narrow_declared_tools(
             middlewares,
@@ -1459,6 +1469,7 @@ def _assemble_lead_agent(
         authorization_provider=_authz_provider,
         skill_authorization=skill_authorization,
         subagent_execution_capacity=subagent_execution_capacity,
+        agent_config=agent_config,
     )
     middlewares, declared_authorized = narrow_declared_tools(
         middlewares,

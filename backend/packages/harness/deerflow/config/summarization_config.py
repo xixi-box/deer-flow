@@ -7,12 +7,34 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_va
 
 from deerflow.config._boolean_guards import reject_boolean
 
-ContextSizeType = Literal["fraction", "tokens", "messages"]
+ContextSizeType = Literal["fraction", "tokens", "messages", "turns"]
 DEFAULT_SKILL_FILE_READ_TOOL_NAMES: tuple[str, ...] = ("read_file", "read", "view", "cat")
 #: Documented default retention policy after summarization. Shared with the
 #: summarization middleware's fraction-keep degradation fallback so the two
 #: cannot drift apart.
 DEFAULT_KEEP: tuple[ContextSizeType, int] = ("messages", 20)
+
+
+def resolve_effective_prompt_budget(
+    context_window_tokens: int | None,
+    model_context_window: int | None,
+    output_token_reserve: int | None = None,
+) -> int | None:
+    """Resolve an agent's effective total window into a usable prompt budget.
+
+    The agent value is capped at the selected model's known native capacity so
+    an agent can narrow the working context but never advertise more than the
+    model can serve. The response cap is reserved from the total because the
+    window covers prompt and completion together. Returns ``None`` when the
+    agent set no effective window, preserving the model-native behavior.
+    """
+    if context_window_tokens is None:
+        return None
+    total = context_window_tokens
+    if isinstance(model_context_window, int) and not isinstance(model_context_window, bool) and model_context_window > 0:
+        total = min(total, model_context_window)
+    reserve = output_token_reserve if isinstance(output_token_reserve, int) and not isinstance(output_token_reserve, bool) and output_token_reserve > 0 else 0
+    return max(1, total - reserve)
 
 
 class ContextSize(BaseModel):
@@ -45,6 +67,8 @@ class ContextSize(BaseModel):
                 raise ValueError(f"fraction ContextSize value must be in (0, 1] (got {self.value!r}) — write 0.8 for 80%, not 80")
         elif self.type == "messages" and not isinstance(self.value, int):
             raise ValueError(f"messages ContextSize value must be a whole number of messages (got {self.value!r}) — it slices the message list, so a float index would raise TypeError at compaction time")
+        elif self.type == "turns" and not isinstance(self.value, int):
+            raise ValueError(f"turns ContextSize value must be a whole number of conversation turns (got {self.value!r}) — it identifies a user-turn boundary")
         elif self.value <= 0:
             raise ValueError(f"{self.type} ContextSize value must be positive (got {self.value!r})")
         return self
@@ -82,6 +106,15 @@ class SummarizationConfig(BaseModel):
         "{'type': 'tokens', 'value': 3000} keeps 3000 tokens, "
         "{'type': 'fraction', 'value': 0.3} keeps 30% of model's max input tokens",
     )
+
+    @field_validator("trigger")
+    @classmethod
+    def _trigger_cannot_use_turns(cls, value: ContextSize | list[ContextSize] | None) -> ContextSize | list[ContextSize] | None:
+        clauses = value if isinstance(value, list) else ([] if value is None else [value])
+        if any(clause.type == "turns" for clause in clauses):
+            raise ValueError("summarization.trigger does not support type 'turns'; use type 'tokens', 'messages' or 'fraction'")
+        return value
+
     trim_tokens_to_summarize: int | None = Field(
         default=4000,
         ge=1,
