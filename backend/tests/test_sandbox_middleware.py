@@ -314,7 +314,7 @@ async def test_fresh_skill_projection_defers_acquire_until_first_tool(monkeypatc
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result is None
+        assert result == {"shared_thread_skill_view": ["allowed"]}
         assert prepared == [("thread-lazy-policy", "owner-policy")]
         assert provider.thread_ids == []
         assert provider.skill_syncs == []
@@ -353,7 +353,7 @@ async def test_deferred_skill_projection_still_authorizes_first_tool(monkeypatch
     try:
         runtime = Runtime(context=context)
         result = await middleware.abefore_agent({}, runtime) if async_hook else middleware.before_agent({}, runtime)
-        assert result is None
+        assert result == {"shared_thread_skill_view": []}
         tool_runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=lambda _: None, tools=[], tool_call_id="tool-1", store=None)
         with pytest.raises(SandboxAuthorizationError, match="denied at first tool"):
             if async_hook:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from deerflow.sandbox.exceptions import SandboxNotFoundError, SandboxRuntimeError
@@ -23,6 +23,58 @@ logger = logging.getLogger(__name__)
 
 DEFERRED_SKILL_VIEW_KEY = "__deferred_sandbox_skill_view"
 SHARED_THREAD_SKILL_VIEW_KEY = "__shared_thread_skill_view"
+SHARED_THREAD_SKILL_VIEW_STATE_KEY = "shared_thread_skill_view"
+
+
+def projected_skill_names(projection: SkillProjectionPaths, *, app_config: Any | None = None) -> set[str]:
+    """Return the names of the skills materialized in a thread's skill projection."""
+    from deerflow.skills.parser import parse_skill_file
+    from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+
+    view_storage = LocalSkillStorage(host_path=str(projection.public.parent), app_config=app_config)
+    names: set[str] = set()
+    for category, category_root, skill_file in view_storage._iter_skill_files():
+        parsed = parse_skill_file(skill_file, category=category, relative_path=skill_file.parent.relative_to(category_root))
+        if parsed is not None:
+            names.add(parsed.name)
+    return names
+
+
+def thread_projected_skill_names(thread_id: str, *, user_id: str | None, app_config: Any | None = None) -> tuple[str, ...] | None:
+    """Return the skill names in a thread's current physical projection."""
+    from deerflow.config.paths import get_paths
+    from deerflow.skills.projection import SkillProjectionPaths
+
+    if user_id is None:
+        return None
+    root = get_paths().thread_skills_view_dir(thread_id, user_id=user_id)
+    if not root.is_dir():
+        return None
+    projection = SkillProjectionPaths(
+        public=root / "public",
+        custom=root / "custom",
+        legacy=root / "legacy",
+        integrations=root / "integrations",
+    )
+    return tuple(sorted(projected_skill_names(projection, app_config=app_config)))
+
+
+def shared_thread_skill_view(context: Mapping[str, Any] | None, state: Mapping[str, Any] | None = None) -> tuple[str, ...] | None:
+    """Return the live run's view, falling back to the checkpointed view.
+
+    A resumed run continues at the pending tools node, so ``before_agent`` does
+    not run and the process-local context starts empty. The middleware also
+    records the same tuple in graph state, which survives the restart.
+    """
+    if isinstance(context, Mapping):
+        view = context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+        if isinstance(view, tuple) and all(isinstance(name, str) for name in view):
+            return view
+    if isinstance(state, Mapping):
+        stored = state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY)
+        if isinstance(stored, (list, tuple)) and all(isinstance(name, str) for name in stored):
+            return tuple(stored)
+    return None
 
 
 class DeferredSkillView:

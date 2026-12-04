@@ -486,6 +486,7 @@ def merge_tool_artifacts(existing: list[ArtifactEntry] | None, new: list[Artifac
 class ThreadState(AgentState):
     sandbox: SandboxStateField
     thread_data: ThreadDataStateField
+    shared_thread_skill_view: NotRequired[list[str] | None]
     title: NotRequired[str | None]
     artifacts: Annotated[list[str], merge_artifacts]
     todos: Annotated[list | None, merge_todos]

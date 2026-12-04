@@ -2,6 +2,7 @@ import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -404,6 +405,81 @@ async def test_execute_item_marks_real_running_then_persists_terminal_result(
     assert (THREAD_INCARNATION_CONTEXT_KEY in executor_kwargs) is expected_present
     if expected_present:
         assert executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] is thread_incarnation
+
+
+@pytest.mark.asyncio
+async def test_execute_item_passes_the_recorded_lead_skill_view(monkeypatch) -> None:
+    """A durable item has no live lead, so the view recorded at submission must
+    reach the executor; otherwise a matching item is isolated."""
+    result = SimpleNamespace(
+        status=FakeStatus.RUNNING,
+        result=None,
+        error=None,
+        stop_reason=None,
+        token_usage_records=None,
+    )
+    execution_spec = {**_request().execution_spec, "parent_sandbox_skills": ["my-skill"]}
+
+    class Repository:
+        async def claim_items(self, **_kwargs):
+            return [
+                {
+                    "id": "item-1",
+                    "item_key": "record-1",
+                    "prompt": "Process record 1",
+                    "batch": {
+                        "id": "batch-1",
+                        "thread_id": "thread-1",
+                        "user_id": "user-1",
+                        "run_id": "run-1",
+                        "execution_spec": execution_spec,
+                    },
+                }
+            ]
+
+        async def mark_item_running(self, *_args, **_kwargs):
+            result.status = FakeStatus.COMPLETED
+            result.result = "done"
+            return True
+
+        async def renew_item_lease(self, *_args, **_kwargs):
+            return {"valid": True, "cancel_requested": False}
+
+        async def finalize_item(self, *_args, **_kwargs):
+            return True
+
+    executor_kwargs = {}
+
+    class Executor:
+        def __init__(self, **kwargs) -> None:
+            executor_kwargs.update(kwargs)
+
+        def execute_async(self, _prompt, task_id=None):
+            return "execution-1"
+
+    monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
+    monkeypatch.setattr("deerflow.skills.storage.get_or_new_user_skill_storage", lambda *_args, **_kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        "deerflow.skills.projection.get_thread_skill_projection_paths",
+        lambda *_args, **_kwargs: SimpleNamespace(public=SimpleNamespace(parent=Path("/nonexistent-projection"))),
+    )
+    monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
+    monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
+    monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    service = SubagentBatchService(
+        repository=Repository(),
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+        execution_capacity=SubagentExecutionCapacity(SubagentRuntimeConfig(max_running=1)),
+    )
+
+    await service.run_once(now=service_module.datetime.now(service_module.UTC))
+    await asyncio.gather(*list(service._executions.values()))
+
+    assert executor_kwargs["parent_sandbox_skills"] == ("my-skill",)
 
 
 @pytest.mark.asyncio

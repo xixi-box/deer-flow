@@ -625,3 +625,61 @@ async def test_batch_task_resolves_subagent_skills_tri_state(
     assert _message(command).status == "success"
     request = submitter.submit.await_args.args[0]
     assert request.execution_spec["subagent_config"]["skills"] == expected_skills
+
+
+@pytest.mark.asyncio
+async def test_batch_task_records_the_lead_skill_view_for_durable_items(monkeypatch) -> None:
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+
+    submitter = _explicit_submitter()
+    monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
+    monkeypatch.setattr(tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
+    monkeypatch.setattr(
+        tool_module,
+        "get_subagent_config",
+        lambda *_args, **_kwargs: SubagentConfig(name="general-purpose", description="General purpose", skills=[]),
+    )
+
+    tool_call_id = "call-parent-view"
+    runtime = _runtime(call_id=tool_call_id)
+    runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = ("my-skill",)
+
+    command = await tool_module.batch_task.coroutine(
+        runtime=runtime,
+        title="Durable",
+        items=[BatchTaskItem(key="record-1", prompt="Process one")],
+        subagent_type="general-purpose",
+        tool_call_id=tool_call_id,
+    )
+
+    assert _message(command).status == "success"
+    request = submitter.submit.await_args.args[0]
+    assert request.execution_spec["parent_sandbox_skills"] == ["my-skill"]
+
+
+@pytest.mark.asyncio
+async def test_batch_task_records_the_checkpointed_skill_view_after_resume(monkeypatch) -> None:
+    submitter = _explicit_submitter()
+    monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
+    monkeypatch.setattr(tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
+    monkeypatch.setattr(
+        tool_module,
+        "get_subagent_config",
+        lambda *_args, **_kwargs: SubagentConfig(name="general-purpose", description="General purpose", skills=[]),
+    )
+
+    tool_call_id = "call-resumed-view"
+    runtime = _runtime(call_id=tool_call_id)
+    runtime.state["shared_thread_skill_view"] = ["my-skill"]
+
+    command = await tool_module.batch_task.coroutine(
+        runtime=runtime,
+        title="Durable resume",
+        items=[BatchTaskItem(key="record-1", prompt="Process one")],
+        subagent_type="general-purpose",
+        tool_call_id=tool_call_id,
+    )
+
+    assert _message(command).status == "success"
+    request = submitter.submit.await_args.args[0]
+    assert request.execution_spec["parent_sandbox_skills"] == ["my-skill"]

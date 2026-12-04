@@ -38,7 +38,13 @@ from deerflow.sandbox.overwrite import unwrap_sandbox
 from deerflow.sandbox.prewarm import close_sandbox_prewarm, start_sandbox_prewarm
 from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider
-from deerflow.sandbox.skill_view import DEFERRED_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_KEY, DeferredSkillView
+from deerflow.sandbox.skill_view import (
+    DEFERRED_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_KEY,
+    SHARED_THREAD_SKILL_VIEW_STATE_KEY,
+    DeferredSkillView,
+    projected_skill_names,
+)
 from deerflow.utils.file_io import await_drained
 
 if TYPE_CHECKING:
@@ -59,6 +65,7 @@ class SandboxMiddlewareState(AgentState):
 
     sandbox: SandboxStateField
     thread_data: ThreadDataStateField
+    shared_thread_skill_view: list[str] | None
 
 
 class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
@@ -126,11 +133,27 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
 
     def _record_shared_thread_skill_view(
         self,
+        state: SandboxMiddlewareState,
         runtime: Runtime,
         shared_view: tuple[str, ...] | None,
-    ) -> None:
+    ) -> dict[str, Any]:
         if shared_view is not None and isinstance(runtime.context, dict):
             runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+        # Persist the view so a resumed run, which starts at the pending tools
+        # node without calling before_agent, can still pass it to task tools.
+        if shared_view is not None:
+            return {SHARED_THREAD_SKILL_VIEW_STATE_KEY: list(shared_view)}
+        if isinstance(state, dict) and state.get(SHARED_THREAD_SKILL_VIEW_STATE_KEY) is not None:
+            return {SHARED_THREAD_SKILL_VIEW_STATE_KEY: None}
+        return {}
+
+    @staticmethod
+    def _merge_shared_view_update(update: dict[str, Any] | None, shared_view_update: dict[str, Any]) -> dict[str, Any] | None:
+        if not shared_view_update:
+            return update
+        if update is None:
+            return shared_view_update
+        return {**shared_view_update, **update}
 
     def _prepare_projection_and_shared_view(
         self,
@@ -144,18 +167,11 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             return projection, None
         if not self._available_skills:
             return projection, ()
-        from deerflow.skills.parser import parse_skill_file
         from deerflow.skills.projection import SkillProjectionPaths
-        from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 
         if not isinstance(projection, SkillProjectionPaths):
             return projection, tuple(sorted(self._available_skills))
-        view_storage = LocalSkillStorage(host_path=str(projection.public.parent), app_config=self._app_config)
-        projected_names: set[str] = set()
-        for category, category_root, skill_file in view_storage._iter_skill_files():
-            parsed = parse_skill_file(skill_file, category=category, relative_path=skill_file.parent.relative_to(category_root))
-            if parsed is not None:
-                projected_names.add(parsed.name)
+        projected_names = projected_skill_names(projection, app_config=self._app_config)
         return projection, tuple(sorted(self._available_skills & projected_names))
 
     def _defer_isolated_view(self, state: SandboxMiddlewareState, runtime: Runtime, scope: SkillSandboxScope) -> dict | None:
@@ -357,7 +373,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             self._apply_network_policy_response(state, runtime)
         user_id = resolve_runtime_user_id(runtime)
         projection, shared_view = self._prepare_projection_and_shared_view(thread_id, user_id=user_id)
-        self._record_shared_thread_skill_view(runtime, shared_view)
+        shared_view_update = self._record_shared_thread_skill_view(state, runtime, shared_view)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
@@ -365,7 +381,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             # touches the persisted sandbox. Runs that only answer or return a
             # terminal Command must not leave an unused owner behind when the
             # graph bypasses after_agent.
-            return super().before_agent(state, runtime)
+            return self._merge_shared_view_update(super().before_agent(state, runtime), shared_view_update)
 
         existing_sandbox_id = self._read_sandbox_id_from_state(state)
         if existing_sandbox_id is None or projection is not None:
@@ -389,7 +405,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                     # Abort this run before the model can reach that state.
                     raise
                 logger.info("Sandbox execution denied for this role; skipping eager sandbox acquisition (thread_id=%s)", thread_id)
-                return None
+                return self._merge_shared_view_update(None, shared_view_update)
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)
             acquired = self._acquire_sandbox(
@@ -424,12 +440,15 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 raise
             logger.info(f"Assigned sandbox {sandbox_id} to thread {thread_id}")
             if existing_sandbox_id == sandbox_id:
-                return super().before_agent(state, runtime)
+                return self._merge_shared_view_update(super().before_agent(state, runtime), shared_view_update)
             if existing_sandbox_id is not None:
-                return {
-                    "sandbox": Overwrite({"sandbox_id": sandbox_id}),
-                }
-            return {"sandbox": {"sandbox_id": sandbox_id}}
+                return self._merge_shared_view_update(
+                    {
+                        "sandbox": Overwrite({"sandbox_id": sandbox_id}),
+                    },
+                    shared_view_update,
+                )
+            return self._merge_shared_view_update({"sandbox": {"sandbox_id": sandbox_id}}, shared_view_update)
         retained_id = self._retain_existing_sandbox(
             state,
             thread_id=thread_id,
@@ -440,8 +459,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             if runtime.context is not None:
                 runtime.context["sandbox_id"] = retained_id
             if retained_id != existing_sandbox_id:
-                return {"sandbox": Overwrite({"sandbox_id": retained_id})}
-        return super().before_agent(state, runtime)
+                return self._merge_shared_view_update({"sandbox": Overwrite({"sandbox_id": retained_id})}, shared_view_update)
+        return self._merge_shared_view_update(super().before_agent(state, runtime), shared_view_update)
 
     def _apply_network_policy_response(self, state: SandboxMiddlewareState, runtime: Runtime) -> None:
         sandbox_id = self._read_sandbox_id_from_state(state)
@@ -488,11 +507,11 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             await run_sync_lifecycle_operation(self._apply_network_policy_response, state, runtime)
         user_id = resolve_runtime_user_id(runtime)
         projection, shared_view = await run_sync_lifecycle_operation(self._prepare_projection_and_shared_view, thread_id, user_id=user_id)
-        self._record_shared_thread_skill_view(runtime, shared_view)
+        shared_view_update = self._record_shared_thread_skill_view(state, runtime, shared_view)
         owner_id = ensure_sandbox_lease_owner(runtime.context)
 
         if self._can_defer_sandbox_acquisition(state, runtime, projection):
-            return await super().abefore_agent(state, runtime)
+            return self._merge_shared_view_update(await super().abefore_agent(state, runtime), shared_view_update)
 
         existing_sandbox_id = self._read_sandbox_id_from_state(state)
         if existing_sandbox_id is None or projection is not None:
@@ -509,7 +528,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 if projection is not None:
                     raise
                 logger.info("Sandbox execution denied for this role; skipping eager sandbox acquisition (thread_id=%s)", thread_id)
-                return None
+                return self._merge_shared_view_update(None, shared_view_update)
             provider = get_sandbox_provider()
             self._require_projection_support(provider, projection)
             acquired = await self._acquire_sandbox_async(
@@ -541,12 +560,15 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 raise
             logger.info(f"Assigned sandbox {sandbox_id} to thread {thread_id}")
             if existing_sandbox_id == sandbox_id:
-                return await super().abefore_agent(state, runtime)
+                return self._merge_shared_view_update(await super().abefore_agent(state, runtime), shared_view_update)
             if existing_sandbox_id is not None:
-                return {
-                    "sandbox": Overwrite({"sandbox_id": sandbox_id}),
-                }
-            return {"sandbox": {"sandbox_id": sandbox_id}}
+                return self._merge_shared_view_update(
+                    {
+                        "sandbox": Overwrite({"sandbox_id": sandbox_id}),
+                    },
+                    shared_view_update,
+                )
+            return self._merge_shared_view_update({"sandbox": {"sandbox_id": sandbox_id}}, shared_view_update)
         retained_id = await self._retain_existing_sandbox_async(
             state,
             thread_id=thread_id,
@@ -557,8 +579,8 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             if runtime.context is not None:
                 runtime.context["sandbox_id"] = retained_id
             if retained_id != existing_sandbox_id:
-                return {"sandbox": Overwrite({"sandbox_id": retained_id})}
-        return await super().abefore_agent(state, runtime)
+                return self._merge_shared_view_update({"sandbox": Overwrite({"sandbox_id": retained_id})}, shared_view_update)
+        return self._merge_shared_view_update(await super().abefore_agent(state, runtime), shared_view_update)
 
     @override
     def before_model(self, state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:

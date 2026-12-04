@@ -33,7 +33,7 @@ from deerflow.mcp_scope import (
 from deerflow.models.selection import authorize_selected_model
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY
+from deerflow.sandbox.skill_view import shared_thread_skill_view, thread_projected_skill_names
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
 from deerflow.subagents.acceptance_checks import check_acceptance_criteria_async, render_acceptance_section
 from deerflow.subagents.capacity import SubagentExecutionCapacity, configured_subagent_queue_timeout_seconds
@@ -1165,7 +1165,22 @@ async def task_tool(
         # system-channel authority over framework instructions.
         "acceptance_criteria": acceptance_criteria,
     }
-    parent_sandbox_skills = parent_context.get(SHARED_THREAD_SKILL_VIEW_KEY)
+    parent_sandbox_skills = shared_thread_skill_view(parent_context, getattr(runtime, "state", None))
+    if parent_sandbox_skills is None and thread_id is not None:
+        # A run resumed at a pending tools node never ran before_agent, so its
+        # context has no view. Rebuild it from the thread projection the lead
+        # left on disk; an old checkpoint without the state field also lands
+        # here.
+        parent_sandbox_skills = await run_assembly(
+            thread_projected_skill_names,
+            str(thread_id),
+            user_id=user_id,
+            app_config=resolved_app_config,
+        )
+    if parent_sandbox_skills is None:
+        available_skills = metadata.get("available_skills")
+        if isinstance(available_skills, list) and all(isinstance(name, str) for name in available_skills):
+            parent_sandbox_skills = tuple(sorted(available_skills))
     if isinstance(parent_sandbox_skills, tuple):
         executor_kwargs["parent_sandbox_skills"] = parent_sandbox_skills
     approval_runtime = parent_context.get("__tool_approval_runtime")
