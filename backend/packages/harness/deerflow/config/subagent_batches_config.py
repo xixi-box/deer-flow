@@ -15,11 +15,15 @@ class SubagentBatchesConfig(BaseModel):
     default_max_running_items: int = Field(default=3, ge=1, le=64)
     max_running_items_per_batch: int = Field(default=64, ge=1, le=1_000)
     max_attempts: int = Field(default=3, ge=1, le=10)
+    provider_retry_base_delay_seconds: float = Field(default=15.0, ge=1.0, le=3_600.0)
+    provider_retry_max_delay_seconds: float = Field(default=300.0, ge=1.0, le=86_400.0)
     max_result_chars: int = Field(default=100_000, ge=1_000, le=1_000_000)
     result_preview_max_chars: int = Field(default=2_000, ge=64, le=100_000)
 
     @model_validator(mode="after")
     def validate_default_limits(self) -> "SubagentBatchesConfig":
+        if self.provider_retry_max_delay_seconds < self.provider_retry_base_delay_seconds:
+            raise ValueError("provider_retry_max_delay_seconds must not be smaller than provider_retry_base_delay_seconds")
         if self.default_max_live_items > self.max_live_items_per_batch:
             raise ValueError("default_max_live_items must not exceed max_live_items_per_batch")
         if self.default_max_running_items > self.max_running_items_per_batch:

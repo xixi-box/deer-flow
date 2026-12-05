@@ -18,6 +18,19 @@ Item prompts must name their input/output paths. Ordering does not certify factu
 accuracy or make advisory acceptance mandatory. Use existing result readers; full
 reports are not copied into every dependent's context.
 
+## Provider-outage backoff
+
+A failed attempt that ends with a structured provider-outage reason
+(`transient`, `busy` or `circuit_open` from the LLM error middleware) belongs to
+the shared provider, not to the item. Such an item returns to `queued` with a
+`not_before` deadline and does not consume an execution attempt, mirroring an
+admission refusal. The delay grows exponentially from
+`provider_retry_base_delay_seconds` up to `provider_retry_max_delay_seconds`, so
+one outage cannot burn every remaining item's retry budget or start the
+requested follow-up while the provider is still down. Claims ignore items whose
+`not_before` is in the future; a successful or ordinary failed attempt clears the
+backoff state.
+
 ## Requested follow-up
 
 `continuation` describes remaining work the user already requested. The lead

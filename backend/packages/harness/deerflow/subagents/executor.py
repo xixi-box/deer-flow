@@ -142,6 +142,10 @@ class SubagentResult:
         status: Current status of the execution.
         result: The final result message (if completed).
         error: Error message (if failed).
+        error_reason: Structured provider-failure reason from the terminal LLM
+            fallback (for example ``transient`` or ``circuit_open``). Durable
+            batch scheduling uses it to distinguish a shared provider outage
+            from this item's own failure without reading error text.
         stop_reason: Why a guardrail cap ended the run early
             (``token_capped`` / ``turn_capped`` / ``loop_capped``), or ``None``
             for a clean run. A capped run keeps a normal status — ``completed``
@@ -184,6 +188,7 @@ class SubagentResult:
     external_task_id: str | None = field(default=None, kw_only=True)
     result: str | None = None
     error: str | None = None
+    error_reason: str | None = None
     stop_reason: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
@@ -283,6 +288,7 @@ class SubagentResult:
         *,
         result: str | None = None,
         error: str | None = None,
+        error_reason: str | None = None,
         stop_reason: str | None = None,
         completed_at: datetime | None = None,
         ai_messages: list[dict[str, Any]] | None = None,
@@ -314,6 +320,8 @@ class SubagentResult:
                 self.result = result
             if error is not None:
                 self.error = error
+            if error_reason is not None:
+                self.error_reason = error_reason
             if stop_reason is not None:
                 self.stop_reason = stop_reason
             if ai_messages is not None:
@@ -390,13 +398,15 @@ def _extract_final_result(final_state: Any, *, trace_id: str, name: str, return_
     return "No response generated"
 
 
-def _extract_llm_error_fallback(final_state: Any) -> str | None:
-    """Return the user-facing error for a terminal LLM fallback message.
+def _extract_llm_error_fallback_details(final_state: Any) -> tuple[str | None, str | None]:
+    """Return the user-facing error and structured reason for a terminal fallback.
 
     ``LLMErrorHandlingMiddleware`` converts provider exceptions into marked
     ``AIMessage`` objects so the graph can terminate cleanly. Clean graph
     termination is not task success, however: subagent callers need the
-    structured marker translated into the existing failed terminal state.
+    structured marker translated into the existing failed terminal state. The
+    reason (``transient``, ``busy``, ``circuit_open``, ...) lets durable batch
+    scheduling recognize a shared provider outage without reading error text.
 
     Only the last assistant message is authoritative, and scanning just the
     tail (rather than all messages) is deliberate. Subagents share the
@@ -415,19 +425,22 @@ def _extract_llm_error_fallback(final_state: Any) -> str | None:
     Error-looking message text without the marker remains ordinary output.
     """
     if final_state is None:
-        return None
+        return None, None
 
     for message in reversed(final_state.get("messages", [])):
         if not isinstance(message, AIMessage):
             continue
 
-        metadata = message.additional_kwargs
+        metadata = message.additional_kwargs or {}
         if metadata.get("deerflow_error_fallback") is not True:
-            return None
+            return None, None
+
+        raw_reason = metadata.get("error_reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
 
         content = message_content_to_text(message.content).strip()
         if content:
-            return content
+            return content, reason
 
         # Defensive: ``_build_error_fallback_message`` always sets a non-empty
         # user-facing ``content`` (and ``error_detail`` via ``_extract_error_detail``,
@@ -435,10 +448,15 @@ def _extract_llm_error_fallback(final_state: Any) -> str | None:
         # guard against a future middleware that emits an empty fallback.
         detail = metadata.get("error_detail")
         if isinstance(detail, str) and detail.strip():
-            return detail.strip()
-        return "LLM request failed"
+            return detail.strip(), reason
+        return "LLM request failed", reason
 
-    return None
+    return None, None
+
+
+def _extract_llm_error_fallback(final_state: Any) -> str | None:
+    """Return only the user-facing error for a terminal LLM fallback message."""
+    return _extract_llm_error_fallback_details(final_state)[0]
 
 
 # Global storage for background task results
@@ -2190,11 +2208,12 @@ class SubagentExecutor:
 
             logger.info(f"[trace={self.trace_id}] Subagent {self.config.name} completed async execution")
             token_usage_records = collector.snapshot_records()
-            llm_error = _extract_llm_error_fallback(final_state)
+            llm_error, llm_error_reason = _extract_llm_error_fallback_details(final_state)
             if llm_error is not None:
                 result.try_set_terminal(
                     SubagentStatus.FAILED,
                     error=llm_error,
+                    error_reason=llm_error_reason,
                     token_usage_records=token_usage_records,
                     tool_receipts=terminal_receipts(),
                 )
@@ -2261,11 +2280,12 @@ class SubagentExecutor:
             # indistinguishable from the raw-text scan below and gets
             # misclassified as a completed task. Consult the same marker the
             # normal-completion path above uses, before falling back to that scan.
-            llm_error = _extract_llm_error_fallback(final_state)
+            llm_error, llm_error_reason = _extract_llm_error_fallback_details(final_state)
             if llm_error is not None:
                 result.try_set_terminal(
                     SubagentStatus.FAILED,
                     error=llm_error,
+                    error_reason=llm_error_reason,
                     stop_reason=stop_reason,
                     token_usage_records=records,
                     tool_receipts=terminal_receipts(),

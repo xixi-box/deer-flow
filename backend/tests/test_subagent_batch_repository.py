@@ -234,6 +234,61 @@ async def test_finalize_retries_then_terminalizes_and_completes_batch(tmp_path) 
     assert batch["counts"]["succeeded"] == 1
 
 
+@pytest.mark.asyncio
+async def test_provider_failure_backoff_grows_without_consuming_attempts(tmp_path) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=1)
+    now = datetime.now(UTC)
+    item = (await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1))[0]
+    assert item["attempt"] == 1
+
+    async def provider_failure(at: datetime) -> None:
+        assert await repo.finalize_item(
+            item["id"],
+            lease_owner="worker-1",
+            succeeded=False,
+            result=None,
+            result_preview=None,
+            result_truncated=False,
+            error="provider unavailable",
+            stop_reason=None,
+            token_usage=None,
+            model_name="model-a",
+            completed_at=at,
+            error_reason="transient",
+            provider_retry_base_delay_seconds=10,
+            provider_retry_max_delay_seconds=100,
+        )
+
+    await provider_failure(now)
+    queued = (await repo.list_items("batch-1", user_id="user-1"))[0]
+    assert (queued["status"], queued["attempt"]) == ("queued", 0)
+    assert queued["not_before"] == (now + timedelta(seconds=10)).isoformat()
+    # max_attempts=1 has not been spent, and the item waits for its delay.
+    assert await repo.claim_items(now=now + timedelta(seconds=9), lease_owner="too-early", lease_seconds=60, limit=1) == []
+
+    second = (await repo.claim_items(now=now + timedelta(seconds=10), lease_owner="worker-2", lease_seconds=60, limit=1))[0]
+    assert second["attempt"] == 1
+    await repo.finalize_item(
+        item["id"],
+        lease_owner="worker-2",
+        succeeded=False,
+        result=None,
+        result_preview=None,
+        result_truncated=False,
+        error="provider unavailable",
+        stop_reason=None,
+        token_usage=None,
+        model_name="model-a",
+        completed_at=now + timedelta(seconds=10),
+        error_reason="busy",
+        provider_retry_base_delay_seconds=10,
+        provider_retry_max_delay_seconds=100,
+    )
+    queued = (await repo.list_items("batch-1", user_id="user-1"))[0]
+    assert queued["not_before"] == (now + timedelta(seconds=30)).isoformat()
+
+
 async def _finalize(repo: SubagentBatchRepository, item_id: str, owner: str, *, succeeded: bool, token_usage, at: datetime) -> None:
     assert await repo.finalize_item(
         item_id,
@@ -688,7 +743,9 @@ async def test_retry_generation_migration_preserves_legacy_failed_item(batch_rep
     async with engine.connect() as connection:
         schema = await connection.scalar(text("SELECT current_schema()")) if backend == "postgres" else ""
     config = bootstrap._get_alembic_config(engine, postgres_schema=schema)
-    revision = "0065_batch_item_retry_generation"
+    # Upgrade to the current head so the ORM model (which also carries later
+    # additive batch-item columns) can read the restored row.
+    revision = "0066_batch_item_provider_backoff"
     await asyncio.to_thread(command.downgrade, config, "0064_coordination_channel_origin")
     async with engine.connect() as connection:
         columns = await connection.run_sync(lambda sync: inspect(sync).get_columns("subagent_batch_items"))

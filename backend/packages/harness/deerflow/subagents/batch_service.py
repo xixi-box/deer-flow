@@ -714,6 +714,9 @@ class SubagentBatchService:
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
                 result_artifact=result_artifact,
+                error_reason=getattr(result, "error_reason", None),
+                provider_retry_base_delay_seconds=getattr(self._config, "provider_retry_base_delay_seconds", 15.0),
+                provider_retry_max_delay_seconds=getattr(self._config, "provider_retry_max_delay_seconds", 300.0),
             )
         except asyncio.CancelledError:
             # Do not finalize on process shutdown. The durable lease expires and

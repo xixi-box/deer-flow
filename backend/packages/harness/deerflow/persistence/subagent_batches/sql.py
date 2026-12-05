@@ -18,7 +18,7 @@ from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.subagent_batches.model import SubagentBatchDependencyRow, SubagentBatchItemRow, SubagentBatchRow
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, validate_acceptance_verdict
 from deerflow.subagents.batch_dependencies import batch_dependencies
-from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchItemInput, batch_continuation_key
+from deerflow.subagents.batch_runtime import BATCH_CONTINUATION_NAMESPACE, BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, PROVIDER_OUTAGE_ERROR_REASONS, BatchItemInput, batch_continuation_key
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
 from deerflow.utils.time import coerce_iso
 
@@ -55,12 +55,17 @@ _ITEM_PUBLIC_FIELDS = (
     "stop_reason",
     "token_usage",
     "acceptance_criteria",
+    "not_before",
     "started_at",
     "completed_at",
     "created_at",
     "updated_at",
 )
-_ITEM_TIMESTAMP_FIELDS = ("started_at", "completed_at", "created_at", "updated_at")
+_ITEM_TIMESTAMP_FIELDS = ("not_before", "started_at", "completed_at", "created_at", "updated_at")
+
+# Cap the exponent so a long outage cannot overflow; the configured maximum
+# delay still bounds the actual wait.
+_PROVIDER_RETRY_MAX_EXPONENT = 16
 
 
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
@@ -403,6 +408,11 @@ class SubagentBatchRepository:
         return usage
 
     @staticmethod
+    def _retry_ready(now: datetime):
+        """Queued items are claimable once their provider-backoff delay ends."""
+        return or_(SubagentBatchItemRow.not_before.is_(None), SubagentBatchItemRow.not_before <= now)
+
+    @staticmethod
     def _dependencies_ready():
         prerequisite = aliased(SubagentBatchItemRow)
         return (
@@ -622,7 +632,7 @@ class SubagentBatchRepository:
                 )
                 terminalized_expired = False
                 for item in expired:
-                    values = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
+                    values = {"lease_owner": None, "lease_expires_at": None, "not_before": None, "updated_at": now}
                     terminal = item.cancel_requested_at is not None or item.attempt >= batch.max_attempts
                     if item.cancel_requested_at is not None:
                         values.update(status="cancelled", completed_at=now)
@@ -705,6 +715,7 @@ class SubagentBatchRepository:
                                 SubagentBatchItemRow.batch_id == batch.id,
                                 SubagentBatchItemRow.status == "queued",
                                 self._dependencies_ready(),
+                                self._retry_ready(now),
                                 SubagentBatchItemRow.cancel_requested_at.is_(None),
                                 SubagentBatchItemRow.id.not_in(exclude_item_ids),
                             )
@@ -725,10 +736,11 @@ class SubagentBatchRepository:
                             SubagentBatchItemRow.id == item.id,
                             SubagentBatchItemRow.status == "queued",
                             self._dependencies_ready(),
+                            self._retry_ready(now),
                             SubagentBatchItemRow.cancel_requested_at.is_(None),
                             SubagentBatchItemRow.batch_id.in_(runnable_batch),
                         )
-                        .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None)
+                        .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None, not_before=None)
                         .execution_options(synchronize_session=False)
                     )
                     if won.rowcount != 1:
@@ -823,6 +835,9 @@ class SubagentBatchRepository:
         completed_at: datetime,
         acceptance_verdict: AcceptanceVerdict | None = None,
         result_artifact: dict[str, Any] | None = None,
+        error_reason: str | None = None,
+        provider_retry_base_delay_seconds: float = 15.0,
+        provider_retry_max_delay_seconds: float = 300.0,
     ) -> bool:
         async with self._sf() as session:
             item, batch = await self._owned_item_for_update(session, item_id, lease_owner)
@@ -838,6 +853,8 @@ class SubagentBatchRepository:
                 "updated_at": completed_at,
                 "acceptance_verdict": None,
                 "result_artifact": None,
+                "provider_retry_count": 0,
+                "not_before": None,
             }
             if cancelled:
                 values.update(status="cancelled", error="Cancelled by user", completed_at=completed_at)
@@ -851,6 +868,23 @@ class SubagentBatchRepository:
                     result_truncated=result_truncated,
                     error=None,
                     completed_at=completed_at,
+                )
+            elif error_reason in PROVIDER_OUTAGE_ERROR_REASONS:
+                # A shared provider outage is not this item's failure. Give the
+                # attempt back and wait before trying again; otherwise a dead
+                # endpoint burns every remaining item's retry budget in seconds.
+                retry_count = min((item.provider_retry_count or 0) + 1, _PROVIDER_RETRY_MAX_EXPONENT)
+                delay_seconds = min(
+                    provider_retry_base_delay_seconds * (2 ** (retry_count - 1)),
+                    provider_retry_max_delay_seconds,
+                )
+                values.update(
+                    status="queued",
+                    error=error,
+                    started_at=None,
+                    attempt=max(0, (item.attempt or 0) - 1),
+                    provider_retry_count=retry_count,
+                    not_before=completed_at + timedelta(seconds=delay_seconds),
                 )
             elif item.attempt < batch.max_attempts:
                 values.update(status="queued", error=error, started_at=None)
@@ -873,7 +907,7 @@ class SubagentBatchRepository:
             if item is None:
                 return False
             cancelled = item.cancel_requested_at is not None or batch is None or batch.status == "cancelled"
-            values = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
+            values = {"lease_owner": None, "lease_expires_at": None, "updated_at": now, "provider_retry_count": 0, "not_before": None}
             if cancelled:
                 values.update(status="cancelled", error="Cancelled by user", completed_at=now)
             else:
@@ -972,6 +1006,8 @@ class SubagentBatchRepository:
                     status="pending",
                     attempt=0,
                     retry_generation=(generation or 0) + 1,
+                    provider_retry_count=0,
+                    not_before=None,
                     error=None,
                     result=None,
                     result_artifact=None,

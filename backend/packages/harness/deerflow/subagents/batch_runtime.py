@@ -10,6 +10,12 @@ BATCH_CONTINUATION_NAMESPACE = "native-subagent-batches"
 BATCH_SUBMISSION_KEY_PREFIX = "batch-v1:"
 BATCH_SUBMISSION_DIGEST_KEY = "_submission_digest"
 
+# Structured ``LLMErrorHandlingMiddleware`` reasons that show the shared model
+# provider is unavailable, not this item. A durable batch must not spend its
+# retry budget on them: defer the item instead, exactly like an admission
+# refusal, so one outage cannot consume every remaining item.
+PROVIDER_OUTAGE_ERROR_REASONS = frozenset({"transient", "busy", "circuit_open"})
+
 
 def batch_continuation_key(batch_id: str) -> str:
     return "native-batch-followup:" + batch_id

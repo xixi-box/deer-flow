@@ -1894,6 +1894,7 @@ class TestAsyncExecutionPath:
 
         assert result.status == SubagentStatus.FAILED
         assert result.error == fallback_text
+        assert result.error_reason == "generic"
         assert result.result is None
         assert result.stop_reason is None
 

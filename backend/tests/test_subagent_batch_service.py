@@ -850,6 +850,99 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_provider_outage_defers_item_without_consuming_an_attempt(monkeypatch, tmp_path) -> None:
+    """A shared provider outage must not spend a durable batch's retry budget.
+
+    The middleware turns an unavailable provider into a structured fallback
+    (``error_reason=transient``). Requeueing that attempt immediately and
+    counting it against ``max_attempts`` lets one outage fail every remaining
+    item within seconds (#8972). The item waits for its backoff delay and its
+    attempt is returned, so it is still claimable after the provider recovers.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.subagent_batches import SubagentBatchRepository
+
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        repository = SubagentBatchRepository(get_session_factory())
+        await repository.create_batch(
+            batch_id="batch-1",
+            user_id="user-1",
+            thread_id="thread-1",
+            run_id="run-1",
+            tool_call_id="call-1",
+            submission_key="run-1:call-1",
+            title="Provider outage",
+            subagent_type="general-purpose",
+            items=[{"key": "record-1", "prompt": "Process record 1"}],
+            max_live_items=1,
+            max_running_items=1,
+            max_attempts=2,
+            execution_spec={
+                "subagent_config": {
+                    "name": "general-purpose",
+                    "description": "test",
+                    "system_prompt": "sys",
+                },
+            },
+        )
+        service = SubagentBatchService(
+            repository=repository,
+            config=SubagentBatchesConfig(lease_seconds=60),
+            runtime_config=SubagentRuntimeConfig(max_running=1),
+            app_config=SimpleNamespace(),
+        )
+
+        provider_failure = SimpleNamespace(
+            status=FakeStatus.FAILED,
+            result=None,
+            error="The configured LLM provider is temporarily unavailable after multiple retries.",
+            error_reason="transient",
+            stop_reason=None,
+            token_usage_records=None,
+            admission_failure=False,
+        )
+
+        class _Executor:
+            def __init__(self, **_kwargs) -> None:
+                pass
+
+            def execute_async(self, _prompt, task_id=None):
+                return task_id or "generated"
+
+        monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
+        monkeypatch.setattr(service_module, "SubagentExecutor", _Executor)
+        monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_a, **_k: "test-model")
+        monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: provider_failure)
+        monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
+        monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+
+        await service.run_once(now=datetime.now(UTC))
+        await asyncio.gather(*list(service._executions.values()))
+
+        item = (await repository.list_items("batch-1", user_id="user-1"))[0]
+        assert item["status"] == "queued"
+        assert item["attempt"] == 0
+
+        retry_now = datetime.now(UTC) + timedelta(seconds=1)
+        assert await repository.claim_items(now=retry_now, lease_owner="too-early", lease_seconds=60, limit=1) == []
+
+        recovered = await repository.claim_items(
+            now=datetime.now(UTC) + timedelta(hours=1),
+            lease_owner="after-recovery",
+            lease_seconds=60,
+            limit=1,
+        )
+        assert len(recovered) == 1
+        assert recovered[0]["attempt"] == 1
+    finally:
+        await close_engine()
+
+
+@pytest.mark.asyncio
 async def test_cancel_during_tool_assembly_skips_launch(monkeypatch, tmp_path) -> None:
     """A batch cancelled while tool assembly is blocked must not launch.
 
