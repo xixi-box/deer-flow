@@ -531,3 +531,64 @@ describe("InputBox /goal rejected by the server", () => {
     },
   );
 });
+
+describe("InputBox suggestion template placeholders", () => {
+  const REQUIRED_WARNING = "Replace the suggestion placeholder before sending.";
+
+  it.each([
+    "请写一封邮件模板，保留 [主题] 作为字段。",
+    "Use [source] as the literal field name.",
+    "Write a blog post about the latest trends on [topic]",
+  ])("sends manually typed text containing %s", async (text) => {
+    const onSubmit = rs.fn();
+    const warning = rs.spyOn(toast, "warning");
+    const { container } = renderComposer({ onSubmit });
+
+    submitForm(container, text);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(warning).not.toHaveBeenCalledWith(REQUIRED_WARNING);
+  });
+
+  it("still blocks an unresolved placeholder from a selected suggestion", async () => {
+    const onSubmit = rs.fn();
+    const warning = rs.spyOn(toast, "warning");
+    const { container } = renderComposer({ onSubmit, isWelcomeMode: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "Research" }));
+    await waitFor(() =>
+      expect(container.querySelector("textarea")?.value).toContain("[topic]"),
+    );
+    const form = container.querySelector("form");
+    if (!(form instanceof HTMLFormElement)) {
+      throw new Error("composer form not rendered");
+    }
+    fireEvent.submit(form);
+
+    await waitFor(() => expect(warning).toHaveBeenCalledWith(REQUIRED_WARNING));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("sends a selected suggestion once its placeholder is filled", async () => {
+    const onSubmit = rs.fn();
+    const warning = rs.spyOn(toast, "warning");
+    const { container } = renderComposer({ onSubmit, isWelcomeMode: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "Research" }));
+    await waitFor(() =>
+      expect(container.querySelector("textarea")?.value).toContain("[topic]"),
+    );
+    typeText(
+      container,
+      "Conduct a deep dive research on quantum computing, and summarize the findings.",
+    );
+    const form = container.querySelector("form");
+    if (!(form instanceof HTMLFormElement)) {
+      throw new Error("composer form not rendered");
+    }
+    fireEvent.submit(form);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(warning).not.toHaveBeenCalledWith(REQUIRED_WARNING);
+  });
+});

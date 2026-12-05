@@ -676,6 +676,9 @@ export function InputBox({
   const [pendingSuggestion, setPendingSuggestion] = useState<string | null>(
     null,
   );
+  // Only text inserted from a suggestion template should be checked for
+  // unfilled placeholders. Manually typed literal brackets are plain text.
+  const suggestionTemplateRef = useRef<string | null>(null);
   const builtinSlashCommands = useMemo<SlashCommandSuggestion[]>(
     () => [
       {
@@ -1450,7 +1453,10 @@ export function InputBox({
         reportUploadLimitViolations(uploadValidation.violations);
         return Promise.reject(new Error("Attachment limits exceeded."));
       }
-      const placeholder = findSuggestionTemplatePlaceholder(message.text);
+      const placeholder =
+        suggestionTemplateRef.current !== null
+          ? findSuggestionTemplatePlaceholder(message.text)
+          : null;
       if (placeholder) {
         toast.warning(t.inputBox.suggestionPlaceholderRequired);
         requestAnimationFrame(() => {
@@ -1465,6 +1471,7 @@ export function InputBox({
           new Error("Suggestion template placeholder is unresolved."),
         );
       }
+      suggestionTemplateRef.current = null;
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
       setInputPolishUndo(null);
@@ -2407,6 +2414,7 @@ export function InputBox({
 
   const setPromptHistoryValue = useCallback(
     (value: string) => {
+      suggestionTemplateRef.current = null;
       textInput.setInput(value);
       requestAnimationFrame(() => {
         if (inlineSkillTextRef.current)
@@ -2593,6 +2601,9 @@ export function InputBox({
     (event: ChangeEvent<HTMLTextAreaElement>) => {
       acceptedDraftRef.current = null;
       pendingDraftSubmissionRef.current = null;
+      if (!findSuggestionTemplatePlaceholder(event.currentTarget.value)) {
+        suggestionTemplateRef.current = null;
+      }
       updateMentionQuery(
         event.currentTarget.value,
         event.currentTarget.selectionStart,
@@ -2628,6 +2639,9 @@ export function InputBox({
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
       const nextText = readReferenceEditor(element);
+      if (!findSuggestionTemplatePlaceholder(nextText)) {
+        suggestionTemplateRef.current = null;
+      }
       const refs = inlineReferences(nextText);
       setConversationReferences((previous) => {
         const known = new Map(conversationReferenceCache.current);
@@ -2908,6 +2922,7 @@ export function InputBox({
   ]);
 
   const onSelectPlaceholder = useCallback((newText: string) => {
+    suggestionTemplateRef.current = newText;
     const placeholder = findSuggestionTemplatePlaceholder(newText);
     if (placeholder) {
       requestAnimationFrame(() => {
