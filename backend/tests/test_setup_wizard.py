@@ -521,6 +521,46 @@ class TestThinkingSupport:
 
 
 class TestLLMStep:
+    def test_openrouter_accepts_custom_model_id(self, monkeypatch, tmp_path):
+        provider_index = next(i for i, p in enumerate(LLM_PROVIDERS) if p.name == "openrouter")
+        choices = []
+
+        def ask_choice(prompt, options, default=None):
+            choices.append(prompt)
+            return provider_index if prompt == "Enter choice" else (default or 0)
+
+        monkeypatch.setattr(llm_step, "ask_choice", ask_choice)
+        prompts = []
+
+        def ask_text(prompt, default="", **_kwargs):
+            prompts.append((prompt, default))
+            return "anthropic/claude-sonnet-4.5"
+
+        monkeypatch.setattr(llm_step, "ask_text", ask_text)
+        monkeypatch.setattr(llm_step, "ask_secret", lambda _prompt: "openrouter-key")
+        result = llm_step.run_llm_step()
+
+        assert prompts == [
+            ("OpenRouter model ID", "google/gemini-2.5-flash-preview"),
+        ]
+        assert result.model_name == "anthropic/claude-sonnet-4.5"
+        assert result.base_url == "https://openrouter.ai/api/v1"
+
+        config_path = tmp_path / "config.yaml"
+        write_config_yaml(
+            config_path,
+            provider_use=result.provider.use,
+            model_name=result.model_name,
+            display_name=result.provider.display_name,
+            api_key_field=result.provider.api_key_field,
+            env_var=result.provider.env_var,
+            extra_model_config=result.provider.extra_config_for(result.model_name),
+            base_url=result.base_url,
+        )
+        model = yaml.safe_load(config_path.read_text())["models"][0]
+        assert model["model"] == "anthropic/claude-sonnet-4.5"
+        assert model["base_url"] == "https://openrouter.ai/api/v1"
+
     @pytest.mark.parametrize("override", [False, True])
     def test_nvidia_nim_self_hosted_config(self, monkeypatch, tmp_path, override):
         provider_index = next(i for i, p in enumerate(LLM_PROVIDERS) if p.name == "nvidia")

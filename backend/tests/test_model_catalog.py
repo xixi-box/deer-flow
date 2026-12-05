@@ -27,7 +27,7 @@ def connection(**kw):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider,endpoint", [("openai", "https://api.openai.com/v1/models"), ("stepfun", "https://api.stepfun.com/v1/models")])
+@pytest.mark.parametrize("provider,endpoint", [("openai", "https://api.openai.com/v1/models"), ("stepfun", "https://api.stepfun.com/v1/models"), ("openrouter", "https://openrouter.ai/api/v1/models")])
 async def test_discovery_uses_saved_key_and_never_writes(setup, monkeypatch, provider, endpoint):
     saved = setup.save(ManagedModel(provider=provider, model="existing", api_key="catalog-secret"), expected_revision=None)
     before = setup.path.read_bytes()

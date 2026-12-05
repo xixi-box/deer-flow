@@ -13,7 +13,7 @@ from pydantic import SecretStr, ValidationError
 
 from app.gateway.routers import managed_models as router
 from deerflow.config.app_config import AppConfig, get_app_config, reset_app_config, set_app_config
-from deerflow.config.managed_model_providers import PROVIDERS
+from deerflow.config.managed_model_providers import PROVIDERS, get_managed_model_provider
 from deerflow.config.managed_models import ManagedModel, ManagedModelInputError, ManagedModelStore, merge_managed_models
 from deerflow.models.factory import create_chat_model
 
@@ -48,6 +48,21 @@ def test_preset_routing_and_conservative_unknown_capabilities(provider, endpoint
     assert not config.supports_reasoning_effort
     assert not config.supports_vision
     assert config.context_window is None
+
+
+def test_openrouter_preset_routes_catalog_models():
+    preset = get_managed_model_provider("openrouter")
+    assert preset.endpoint == "https://openrouter.ai/api/v1"
+    assert preset.adapter == "langchain_openai:ChatOpenAI"
+    assert preset.public() == {"id": "openrouter", "display_name": "OpenRouter", "requires_api_key": True, "custom_endpoint": False}
+
+    profile = ManagedModel(provider="openrouter", model="anthropic/claude-sonnet-4.5", api_key="test-key")
+    runtime = profile.runtime_config()
+    assert runtime.use == "langchain_openai:ChatOpenAI"
+    assert runtime.model_extra["base_url"] == "https://openrouter.ai/api/v1"
+    assert runtime.model == "anthropic/claude-sonnet-4.5"
+    assert not runtime.supports_thinking
+    assert not runtime.supports_vision
 
 
 def test_automatic_names_are_valid_unique_and_stable(store):
@@ -256,7 +271,7 @@ async def test_probe_and_chat_share_real_sdk_protocol_and_auth(store, wire, prov
             assert probe_body["tool_choice"]["function"]["name"] == "connection_check"
         else:
             assert probe_body["tool_choice"] == "auto"
-        token_field = "max_completion_tokens" if provider == "openai" else "max_tokens"
+        token_field = "max_completion_tokens" if provider in {"openai", "openrouter"} else "max_tokens"
         assert probe_body[token_field] == 32
         assert chat_body[token_field] == 64
 

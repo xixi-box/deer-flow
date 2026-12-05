@@ -521,6 +521,7 @@ LLM_PROVIDERS: list[LLMProvider] = [
             "max_tokens": 8192,
             "temperature": 0.7,
         },
+        model_prompt="OpenRouter model ID",
     ),
     LLMProvider(
         name="orcarouter",

@@ -48,6 +48,7 @@ PROVIDERS = (
     ManagedModelProvider("minimax", "MiniMax (International, API)", "https://api.minimax.io/v1", _MINIMAX, defaults={"temperature": 1.0}),
     ManagedModelProvider("minimax-cn", "MiniMax (China, API)", "https://api.minimaxi.com/v1", _MINIMAX, defaults={"temperature": 1.0}),
     ManagedModelProvider("stepfun", "StepFun", "https://api.stepfun.com/v1", _STEPFUN),
+    ManagedModelProvider("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
     ManagedModelProvider("openai-compatible", "Custom OpenAI-compatible", None),
 )
 _PROVIDER_BY_ID = {provider.id: provider for provider in PROVIDERS}
